@@ -84,11 +84,19 @@ export function createWindowsReadinessProbe(
 			if (cancellation.cancelled) throw new ReadinessCancelledError('Проверка отменена');
 			await new Promise<void>((resolve, reject) => {
 				let settled = false;
-				let offCancel = () => {};
+				let offCancel: (() => void) | undefined;
+				let deadline: NodeJS.Timeout | undefined;
 				const finish = (error?: Error) => {
 					if (settled) return;
 					settled = true;
-					offCancel();
+					if (deadline) {
+						clearTimeout(deadline);
+						deadline = undefined;
+					}
+					if (offCancel) {
+						offCancel();
+						offCancel = undefined;
+					}
 					if (error) reject(error);
 					else resolve();
 				};
@@ -107,6 +115,7 @@ export function createWindowsReadinessProbe(
 						windowsHide: true,
 					},
 					(error, _stdout, stderr) => {
+						if (settled) return;
 						if (!error) {
 							finish();
 							return;
@@ -143,10 +152,37 @@ export function createWindowsReadinessProbe(
 						);
 					},
 				);
-				offCancel = cancellation.onCancel(() => {
+				// The script arrives through -Command and the filename through
+				// the environment, so stdin is unused. PowerShell 2 on Windows 7
+				// waits for this pipe to close and otherwise never exits
+				// (nodejs/node#25645). Close it before waiting for the child.
+				if (child.stdin) {
+					try {
+						child.stdin.on('error', () => {});
+						child.stdin.end();
+					} catch {
+						// Closing unused stdin must not change readiness semantics.
+					}
+				}
+				if (settled) return;
+				// Do not rely only on execFile's timeout: after killing
+				// PowerShell 2 its callback may never fire (nodejs/node#25645).
+				deadline = setTimeout(() => {
+					if (settled) return;
+					child.kill();
+					finish(
+						new ReadinessTimeoutError(
+							`Проверка готовности файла не завершилась за ${timeoutMs} мс`,
+						),
+					);
+				}, timeoutMs);
+				if (settled) return;
+				const stop = cancellation.onCancel(() => {
+					if (settled) return;
 					child.kill();
 					finish(new ReadinessCancelledError('Проверка отменена'));
 				});
+				if (!settled) offCancel = stop;
 			});
 		} finally {
 			release();

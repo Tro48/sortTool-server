@@ -13,9 +13,15 @@ const execFileMock = vi.mocked(execFile);
 function cancellation() {
 	let cancelled = false;
 	const listeners = new Set<() => void>();
-	const token: ReadinessCancellation & { cancel: () => void } = {
+	const token: ReadinessCancellation & {
+		cancel: () => void;
+		readonly listenerCount: number;
+	} = {
 		get cancelled() {
 			return cancelled;
+		},
+		get listenerCount() {
+			return listeners.size;
 		},
 		onCancel(listener) {
 			listeners.add(listener);
@@ -23,17 +29,32 @@ function cancellation() {
 		},
 		cancel() {
 			cancelled = true;
-			for (const listener of Array.from(listeners)) listener();
+			const pending = Array.from(listeners);
+			listeners.clear();
+			for (const listener of pending) listener();
 		},
 	};
 	return token;
 }
 
 type Callback = (error: Error | null, stdout: string, stderr: string) => void;
-type Child = { kill: ReturnType<typeof vi.fn> };
+type Child = {
+	kill: ReturnType<typeof vi.fn>;
+	stdin?: { end: ReturnType<typeof vi.fn>; on: ReturnType<typeof vi.fn> };
+};
+
+function childStub(onEnd?: () => void): Child {
+	return {
+		kill: vi.fn(),
+		stdin: {
+			end: vi.fn(() => onEnd?.()),
+			on: vi.fn(),
+		},
+	};
+}
 
 function respond(error: Error | null, stderr = '') {
-	const child: Child = { kill: vi.fn() };
+	const child = childStub();
 	execFileMock.mockImplementationOnce((_file, _args, _options, callback) => {
 		(callback as unknown as Callback)(error, '', stderr);
 		return child as never;
@@ -75,6 +96,47 @@ describe('Windows exclusive readiness probe', () => {
 		});
 	});
 
+	it('closes the unused child stdin immediately', async () => {
+		let ended = false;
+		execFileMock.mockImplementationOnce((_file, _args, _options, callback) => {
+			const child = childStub(() => {
+				ended = true;
+				(callback as unknown as Callback)(null, '', '');
+			});
+			return child as never;
+		});
+		const probe = createWindowsReadinessProbe({ timeoutMs: 1000 });
+		await expect(probe('C:\\jobs\\a.pdf', cancellation())).resolves.toBeUndefined();
+		const child = execFileMock.mock.results[0]!.value as Child;
+		expect(child.stdin!.end).toHaveBeenCalledTimes(1);
+		expect(ended).toBe(true);
+	});
+
+	it('times out without a callback, releases the semaphore and ignores a late callback', async () => {
+		const pending: Array<{ callback: Callback; child: Child }> = [];
+		execFileMock.mockImplementation((_file, _args, _options, callback) => {
+			const child = childStub();
+			pending.push({ callback: callback as unknown as Callback, child });
+			return child as never;
+		});
+		const probe = createWindowsReadinessProbe({ concurrency: 1, timeoutMs: 200 });
+		const token = cancellation();
+		const first = probe('C:\\jobs\\one.pdf', token);
+		await expect(first).rejects.toMatchObject({ code: 'ETIMEDOUT' });
+		expect(pending[0]!.child.kill).toHaveBeenCalledTimes(1);
+		expect(token.listenerCount).toBe(0);
+		expect(execFileMock).toHaveBeenCalledTimes(1);
+
+		// A killed PowerShell 2 process can invoke its callback much later, or
+		// never. A late callback must not settle the probe or leak the slot.
+		pending[0]!.callback(null, '', '');
+		await Promise.resolve();
+		const second = probe('C:\\jobs\\two.pdf', cancellation());
+		await vi.waitFor(() => expect(execFileMock).toHaveBeenCalledTimes(2));
+		pending[1]!.callback(null, '', '');
+		await expect(second).resolves.toBeUndefined();
+	});
+
 	it('passes the filename through the environment and keeps fixed safe arguments', async () => {
 		respond(null);
 		const file = 'C:\\Jobs\\a "quoted" $(not-code).pdf';
@@ -97,7 +159,7 @@ describe('Windows exclusive readiness probe', () => {
 	it('caps concurrent PowerShell processes', async () => {
 		const pending: Array<{ callback: Callback; child: Child }> = [];
 		execFileMock.mockImplementation((_file, _args, _options, callback) => {
-			const child: Child = { kill: vi.fn() };
+			const child = childStub();
 			pending.push({ callback: callback as unknown as Callback, child });
 			return child as never;
 		});
@@ -119,7 +181,7 @@ describe('Windows exclusive readiness probe', () => {
 	it('kills the running PowerShell probe when its cancellation token fires', async () => {
 		const pending: Array<{ callback: Callback; child: Child }> = [];
 		execFileMock.mockImplementation((_file, _args, _options, callback) => {
-			const child: Child = { kill: vi.fn() };
+			const child = childStub();
 			pending.push({ callback: callback as unknown as Callback, child });
 			return child as never;
 		});
@@ -129,6 +191,9 @@ describe('Windows exclusive readiness probe', () => {
 		await Promise.resolve();
 		token.cancel();
 		await expect(running).rejects.toMatchObject({ code: 'ECANCELLED' });
-		expect(pending[0]!.child.kill).toHaveBeenCalled();
+		expect(pending[0]!.child.kill).toHaveBeenCalledTimes(1);
+		expect(token.listenerCount).toBe(0);
+		pending[0]!.callback(Object.assign(new Error('late'), { killed: true }), '', '');
+		await Promise.resolve();
 	});
 });

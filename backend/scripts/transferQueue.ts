@@ -4,6 +4,8 @@ import path from 'path';
 import type { ILogItem, PendingTransferJob } from '../../src/types/types';
 import {
 	ReadinessCancelledError,
+	ReadinessTimeoutError,
+	ReadinessUnavailableError,
 	createDefaultReadinessProbe,
 	type ReadinessCancellation,
 	type ReadinessProbe,
@@ -44,9 +46,23 @@ function errorCode(error: unknown): string {
 	return (error as NodeJS.ErrnoException)?.code || '';
 }
 
+// A readiness probe that could not confirm closure is an infrastructure
+// failure, not a transient filesystem error. It must be visible instead of
+// being retried forever as the ETIMEDOUT file code happens to match.
+function isInfrastructureReadinessError(error: unknown): boolean {
+	return (
+		error instanceof ReadinessTimeoutError ||
+		error instanceof ReadinessUnavailableError ||
+		errorCode(error) === 'EREADINESS'
+	);
+}
+
 // EBUSY is reported by Windows for files still being written or shared.
 // EPERM covers sharing violations; EACCES is also transient on SMB shares.
+// A genuine filesystem ETIMEDOUT remains retryable, but the readiness
+// probe's own timeout does not.
 export function isTransientFsError(error: unknown): boolean {
+	if (error instanceof ReadinessTimeoutError) return false;
 	return ['EBUSY', 'EPERM', 'EACCES', 'EAGAIN', 'ETXTBSY', 'ETIMEDOUT'].includes(
 		errorCode(error),
 	);
@@ -831,6 +847,10 @@ export class TransferQueue {
 					await this.wait();
 					continue;
 				}
+				if (isInfrastructureReadinessError(error)) {
+					this.preserveUnverified(record, error);
+					return;
+				}
 				await this.failClaimed(record, error);
 				return;
 			}
@@ -982,6 +1002,22 @@ export class TransferQueue {
 		this.removeRecordQuietly(record.id);
 		this.sendLog(
 			`Ошибка отправки: ${error}. Исходный файл сохранён.`,
+			'error',
+			record.fileName,
+			record.id,
+		);
+	}
+
+	private preserveUnverified(record: PendingTransferJob, error: unknown): void {
+		// The probe could not confirm that the producer closed the claimed
+		// file. Copying, renaming or deleting it now could capture or destroy
+		// bytes still being written, so keep the .pending file and manifest.
+		this.release(record);
+		const claimed = record.claimedPath;
+		const recovery =
+			claimed && fs.existsSync(claimed) ? ` Файл для восстановления: ${claimed}` : '';
+		this.sendLog(
+			`Проверка готовности не выполнена: ${error}. Файл оставлен в очереди.${recovery}`,
 			'error',
 			record.fileName,
 			record.id,

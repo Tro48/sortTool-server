@@ -47,6 +47,7 @@ function logValues() {
 		id?: string;
 		fileName: string;
 		state: string;
+		message: string;
 	}>;
 }
 
@@ -775,6 +776,120 @@ describe('bulk transfers without unnecessary staging', () => {
 		expect(fs.readFileSync(source, 'utf8')).toBe('original');
 		expect(readJobs()).toEqual({});
 		expect(logValues().some((log) => log.state === 'error')).toBe(true);
+	});
+
+	it('surfaces an infrastructure readiness timeout instead of retrying indefinitely', async () => {
+		const { ReadinessTimeoutError } = await import('../scripts/readiness');
+		const source = path.join(root, 'input', 'job_CMYK.pdf');
+		const destination = path.join(root, 'output', 'press', 'job_CMYK.pdf');
+		fs.writeFileSync(source, 'original');
+		const probe = vi.fn(async () => {
+			throw new ReadinessTimeoutError('Проверка готовности файла не завершилась');
+		});
+		const readyQueue = utils.configureTransferQueue(io, {
+			pollInterval: 5,
+			readinessProbe: probe,
+			readinessStabilityMs: 0,
+		});
+		readyQueue.start();
+
+		await utils.copyFile(source, io);
+		expect(probe).toHaveBeenCalledTimes(1);
+		expect(fs.existsSync(destination)).toBe(false);
+		expect(fs.readFileSync(source, 'utf8')).toBe('original');
+		expect(readJobs()).toEqual({});
+		const error = logValues().find((log) => log.state === 'error');
+		expect(error?.message).toContain('Проверка готовности');
+	});
+
+	it('keeps retrying a genuine filesystem ETIMEDOUT', async () => {
+		const blockedSource = path.join(root, 'input', 'blocked_CMYK.pdf');
+		const blockedDestination = path.join(root, 'output', 'press', 'blocked_CMYK.pdf');
+		const freeSource = path.join(root, 'input', 'free_RGB.pdf');
+		const freeDestination = path.join(root, 'output', 'rgb', 'free_RGB.pdf');
+		fs.writeFileSync(blockedSource, 'blocked');
+		fs.writeFileSync(freeSource, 'free');
+
+		const realLstat = fs.promises.lstat.bind(fs.promises);
+		let failed = false;
+		vi.spyOn(fs.promises, 'lstat').mockImplementation(async (file) => {
+			if (!failed && String(file) === blockedSource) {
+				failed = true;
+				throw osError('ETIMEDOUT', 'filesystem operation timed out');
+			}
+			return realLstat(file);
+		});
+
+		const blocked = utils.copyFile(blockedSource, io);
+		const free = utils.copyFile(freeSource, io);
+		await free;
+		expect(failed).toBe(true);
+		expect(fs.readFileSync(freeDestination, 'utf8')).toBe('free');
+
+		await vi.waitFor(
+			() => {
+				expect(fs.readFileSync(blockedDestination, 'utf8')).toBe('blocked');
+				expect(fs.existsSync(blockedSource)).toBe(false);
+			},
+			{ timeout: 3000, interval: 10 },
+		);
+		await blocked;
+		expect(readJobs()).toEqual({});
+		expect(logValues().some((log) => log.state === 'error')).toBe(false);
+	});
+
+	it('preserves an unverified claimed file on an infrastructure readiness timeout', async () => {
+		const { ReadinessTimeoutError } = await import('../scripts/readiness');
+		const source = path.join(root, 'input', 'job_CMYK.pdf');
+		const destination = path.join(root, 'output', 'press', 'job_CMYK.pdf');
+		const claimed = path.join(root, 'input', '.sorttool-timeout.pending');
+		fs.writeFileSync(claimed, 'pending-bytes');
+		fs.writeFileSync(
+			storage.jobsDir,
+			JSON.stringify({
+				timeout: {
+					id: 'timeout',
+					fileName: 'job_CMYK.pdf',
+					originalPath: source,
+					claimedPath: claimed,
+					destination,
+					createdAt: new Date().toISOString(),
+				},
+			}),
+		);
+
+		let probes = 0;
+		const probe = vi.fn(async () => {
+			probes++;
+			throw new ReadinessTimeoutError('Проверка не завершилась');
+		});
+		const realCopy = fs.promises.copyFile.bind(fs.promises);
+		const copy = vi.spyOn(fs.promises, 'copyFile').mockImplementation((from, to, flags) =>
+			realCopy(from, to, flags),
+		);
+		const readyQueue = utils.configureTransferQueue(io, {
+			pollInterval: 5,
+			readinessProbe: probe,
+			readinessStabilityMs: 0,
+		});
+		readyQueue.start();
+
+		await vi.waitFor(
+			() => {
+				const error = logValues().find((log) => log.state === 'error');
+				expect(error?.message).toContain('Проверка готовности');
+			},
+			{ timeout: 3000, interval: 10 },
+		);
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(probes).toBe(1);
+		expect(copy).not.toHaveBeenCalled();
+		expect(fs.existsSync(source)).toBe(false);
+		expect(fs.readFileSync(claimed, 'utf8')).toBe('pending-bytes');
+		expect(fs.existsSync(destination)).toBe(false);
+		const jobs = readJobs();
+		expect(Object.keys(jobs)).toHaveLength(1);
+		expect(jobs.timeout?.claimedPath).toBe(claimed);
 	});
 
 	it('cancels readiness polling promptly on stop', async () => {
