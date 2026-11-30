@@ -2,13 +2,15 @@
 defineOptions({ name: 'MainPage' });
 import { storeToRefs } from 'pinia';
 import { onMounted, onUnmounted, ref } from 'vue';
-import { useSocket } from '../stores/useSettingsStore';
+import { useSettings, useSocket } from '../stores/useSettingsStore';
 import LogsBlock from './LogsBlock.vue';
 import SettingsBlock from './SettingsBlock.vue';
 import TabsPanel from './TabsPanel.vue';
 
 const socket = useSocket();
+const settings = useSettings();
 const { scriptState } = storeToRefs(socket);
+const { importSuccess } = storeToRefs(settings);
 
 const socketError = ref('');
 let unsubscribe = () => {};
@@ -55,6 +57,7 @@ onUnmounted(() => {
 		</div>
 		<p v-if="scriptState">{{ scriptState }}</p>
 	</header>
+	<p v-if="importSuccess" role="status">{{ importSuccess }}</p>
 	<p v-if="socketError" role="alert">{{ socketError }}</p>
 	<main class="main">
 		<TabsPanel :names="['Логи', 'Настройки']" :panels="[LogsBlock, SettingsBlock]" />

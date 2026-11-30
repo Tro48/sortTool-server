@@ -19,6 +19,7 @@ interface ISettingsState {
 	listenDir: string;
 	isSettingsDirState: boolean;
 	pendingFoldersDir: boolean;
+	importSuccess: string;
 	error: string;
 }
 
@@ -38,6 +39,7 @@ export const useSettings = defineStore('settingsStore', {
 		listenDir: '',
 		isSettingsDirState: false,
 		pendingFoldersDir: false,
+		importSuccess: '',
 		error: '',
 	}),
 	actions: {

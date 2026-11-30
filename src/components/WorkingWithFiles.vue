@@ -16,9 +16,16 @@ const settings = useSettings();
 const inputRef = ref<HTMLInputElement | null>(null);
 const loading = ref(false);
 const importError = ref('');
+const importMessage = ref('');
+const SUCCESS_MESSAGE = 'Настройки успешно загружены';
+const READ_ERROR_MESSAGE = 'Не удалось прочитать файл настроек';
 
 function openPicker() {
 	inputRef.value?.click();
+}
+
+function parseSettings(text: string): SettingsFileData {
+	return JSON.parse(text.replace(/^\uFEFF/, '')) as SettingsFileData;
 }
 
 function onChange(event: Event) {
@@ -27,44 +34,68 @@ function onChange(event: Event) {
 	if (!file || loading.value) return;
 	loading.value = true;
 	importError.value = '';
+	importMessage.value = 'Чтение файла настроек…';
+	settings.importSuccess = '';
 	const reader = new FileReader();
 	const finishReading = () => {
 		loading.value = false;
 		input.value = '';
 	};
+	const failReading = (message: string) => {
+		importMessage.value = '';
+		importError.value = message;
+		finishReading();
+	};
 	reader.onload = async () => {
 		try {
-			const data: SettingsFileData = JSON.parse(String(reader.result));
+			const data = parseSettings(String(reader.result));
+			importMessage.value = 'Сохранение настроек на сервере…';
 			if (!(await settings.fetchUploadSettings(data))) {
-				importError.value = settings.error;
+				failReading(settings.error || 'Не удалось загрузить настройки');
 				return;
 			}
-			if (!(await settings.fetchSettingsDirState()) || !settings.isSettingsDirState) {
-				importError.value =
-					settings.error || 'Укажите папку отслеживания и папку назначения';
+			if (!settings.isSettingsDirState) {
+				failReading('Укажите папку отслеживания и папку назначения');
 				return;
 			}
-			await router.push({ name: 'Home' });
+			importMessage.value = SUCCESS_MESSAGE;
+			settings.importSuccess = SUCCESS_MESSAGE;
+			if (router.currentRoute.value.name !== 'Home') {
+				try {
+					await router.push({ name: 'Home' });
+				} catch {
+					// The import is already saved; a navigation failure must not hide that result.
+				}
+			}
 		} catch (error) {
-			importError.value =
+			failReading(
 				error instanceof SyntaxError
 					? 'Некорректный JSON в файле настроек'
-					: getErrorMessage(error);
+					: getErrorMessage(error),
+			);
 		} finally {
 			finishReading();
 		}
 	};
 	reader.onerror = () => {
-		importError.value = 'Не удалось прочитать файл настроек';
-		finishReading();
+		failReading(READ_ERROR_MESSAGE);
 	};
-	reader.readAsText(file);
+	reader.onabort = () => {
+		failReading('Чтение файла настроек прервано');
+	};
+	try {
+		reader.readAsText(file);
+	} catch {
+		failReading(READ_ERROR_MESSAGE);
+	}
 }
 </script>
 
 <template>
 	<div class="settings-dw-block" :class="customClass">
 		<slot></slot>
+		<p v-if="importMessage" role="status">{{ importMessage }}</p>
+		<p v-else-if="settings.importSuccess" role="status">{{ settings.importSuccess }}</p>
 		<p v-if="importError" role="alert">{{ importError }}</p>
 		<input
 			ref="inputRef"

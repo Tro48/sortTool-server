@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { useSettings } from '@/stores/useSettingsStore';
 import { storeToRefs } from 'pinia';
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import ButtonUi from './ButtonUi.vue';
 import Input from './Input.vue';
@@ -17,6 +17,13 @@ const absolutePath = /^([a-zA-Z]:[/\\]|[/\\])/;
 const validate = (value: string) => absolutePath.test(value) && !value.includes('\0');
 const validateState = computed(
 	() => !validate(inputDataRootFolderDir.value) || !validate(inputDataListenFolderDir.value),
+);
+watch(
+	() => [settings.foldersDir, settings.listenDir] as const,
+	([foldersDir, listenDir]) => {
+		inputDataRootFolderDir.value = foldersDir;
+		inputDataListenFolderDir.value = listenDir;
+	},
 );
 
 const handler = async () => {
