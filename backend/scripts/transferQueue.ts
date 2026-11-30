@@ -31,12 +31,20 @@ export interface TransferQueueOptions {
 	pollInterval?: number;
 	readinessProbe?: ReadinessProbe;
 	readinessStabilityMs?: number;
+	statusHeartbeatMs?: number;
+	copyHeartbeatIntervalMs?: number;
 }
 
 type TransferPhase = NonNullable<PendingTransferJob['phase']>;
 type FileStatus = 'file' | 'missing' | 'unavailable' | 'other';
 
 const PHASES: TransferPhase[] = ['copy', 'stage', 'waiting', 'delete'];
+// Bump this marker when transport diagnostics change. It is deliberately
+// included in the first pending row so a running target binary can be
+// distinguished from an old executable without relying on file timestamps.
+export const DIAGNOSTICS_REVISION = 'copy-diag-1';
+const DEFAULT_STATUS_HEARTBEAT_MS = 30000;
+const DEFAULT_COPY_HEARTBEAT_INTERVAL_MS = 1000;
 
 function phaseOf(job: PendingTransferJob): TransferPhase {
 	return job.phase || 'waiting';
@@ -44,6 +52,32 @@ function phaseOf(job: PendingTransferJob): TransferPhase {
 
 function errorCode(error: unknown): string {
 	return (error as NodeJS.ErrnoException)?.code || '';
+}
+
+function diagnosticsMarker(): string {
+	return `Диагностика: ${DIAGNOSTICS_REVISION}, Node ${process.version}.`;
+}
+
+function elapsedSeconds(startedAt: number): number {
+	return Math.max(0, Math.round((Date.now() - startedAt) / 1000));
+}
+
+function safeErrorDetail(error: unknown): string {
+	const raw = error instanceof Error ? error.message : String(error);
+	const win32 = /WIN32=(\d+)/i.exec(raw);
+	const text = win32
+		? `WIN32=${win32[1]}`
+		: raw.replace(/powershell\.exe/gi, '').replace(/-Command/gi, '');
+	const cleaned = text.replace(/\s+/g, ' ').trim();
+	if (!cleaned || cleaned.includes('Command failed:')) return '';
+	return cleaned.length > 160 ? `${cleaned.slice(0, 157)}...` : cleaned;
+}
+
+function operationFailure(operation: string, code: string, error?: unknown): string {
+	const detail = error === undefined ? '' : safeErrorDetail(error);
+	return `операция ${operation}, код ${code || 'unknown'}${
+		detail ? ` (${detail})` : ''
+	}`;
 }
 
 // A readiness probe that could not confirm closure is an infrastructure
@@ -196,6 +230,10 @@ export class TransferQueue {
 	private readonly pollInterval: number;
 	private readonly readinessProbe: ReadinessProbe | undefined;
 	private readonly readinessStabilityMs: number;
+	private readonly statusHeartbeatMs: number;
+	private readonly copyHeartbeatIntervalMs: number;
+	private readonly statusStates = new Map<string, Map<string, number>>();
+	private readonly progressTimers = new Set<NodeJS.Timeout>();
 	private readonly probeTokens = new Set<ProbeToken>();
 	private running = false;
 	private readonly intakes = new Map<string, Intake>();
@@ -230,6 +268,14 @@ export class TransferQueue {
 			options.readinessStabilityMs !== undefined && options.readinessStabilityMs >= 0
 				? options.readinessStabilityMs
 				: defaultStability;
+		this.statusHeartbeatMs =
+			options.statusHeartbeatMs && options.statusHeartbeatMs > 0
+				? options.statusHeartbeatMs
+				: DEFAULT_STATUS_HEARTBEAT_MS;
+		this.copyHeartbeatIntervalMs =
+			options.copyHeartbeatIntervalMs && options.copyHeartbeatIntervalMs > 0
+				? options.copyHeartbeatIntervalMs
+				: DEFAULT_COPY_HEARTBEAT_INTERVAL_MS;
 	}
 
 	get isRunning(): boolean {
@@ -243,9 +289,16 @@ export class TransferQueue {
 		if (loaded.blocked) return;
 		const jobs = loaded.jobs;
 		let changed = loaded.changed;
+		const removals: Array<{
+			fileName: string;
+			id: string;
+			message: string;
+			state: ILogItem['state'];
+		}> = [];
 		for (const [id, job] of Object.entries(jobs)) {
 			const phase = phaseOf(job);
 			let remove = false;
+			let removalMessage = '';
 			if (phase === 'stage') {
 				// A crash can happen after rename but before the phase update.
 				// In that case the claimed file is authoritative for the old job.
@@ -259,16 +312,20 @@ export class TransferQueue {
 					}
 				} else {
 					const original = this.statusOf(job.originalPath);
-					if (original === 'missing') remove = true;
-					else if (original !== 'file')
+					if (original === 'missing') {
+						remove = true;
+						removalMessage = `Файл ${job.originalPath} не найден при восстановлении задания. Задание снято; новые файлы не изменены.`;
+					} else if (original !== 'file')
 						console.error(
 							`Задание ${id} временно недоступно, запись сохранена: ${job.originalPath}`,
 						);
 				}
 			} else if (phase === 'waiting') {
 				const status = job.claimedPath ? this.statusOf(job.claimedPath) : 'missing';
-				if (status === 'missing') remove = true;
-				else if (status !== 'file')
+				if (status === 'missing') {
+					remove = true;
+					removalMessage = `Временный файл ${job.claimedPath} не найден при восстановлении задания. Задание снято; новые файлы не изменены.`;
+				} else if (status !== 'file')
 					console.error(
 						`Задание ${id} временно недоступно, запись сохранена: ${job.claimedPath}`,
 					);
@@ -278,8 +335,10 @@ export class TransferQueue {
 				}
 			} else if (phase === 'copy') {
 				const status = this.statusOf(job.originalPath);
-				if (status === 'missing') remove = true;
-				else if (status !== 'file')
+				if (status === 'missing') {
+					remove = true;
+					removalMessage = `Исходный файл ${job.originalPath} не найден при восстановлении задания. Задание снято; новые файлы не изменены.`;
+				} else if (status !== 'file')
 					console.error(
 						`Задание ${id} временно недоступно, запись сохранена: ${job.originalPath}`,
 					);
@@ -290,8 +349,10 @@ export class TransferQueue {
 			} else {
 				const target = job.claimedPath || job.originalPath;
 				const status = this.statusOf(target);
-				if (status === 'missing') remove = true;
-				else if (status !== 'file')
+				if (status === 'missing') {
+					remove = true;
+					removalMessage = `Файл уже отсутствует при завершении отправки; запись очереди очищена: ${target}.`;
+				} else if (status !== 'file')
 					console.error(`Задание ${id} временно недоступно, запись сохранена: ${target}`);
 				if (!remove && !job.identity) {
 					job.identity = fileIdentity(target);
@@ -301,6 +362,13 @@ export class TransferQueue {
 			if (remove) {
 				delete jobs[id];
 				changed = true;
+				this.statusStates.delete(id);
+				removals.push({
+					fileName: job.fileName,
+					id,
+					message: removalMessage,
+					state: phase === 'delete' ? 'pass' : 'error',
+				});
 				continue;
 			}
 			this.reserve(job);
@@ -316,10 +384,18 @@ export class TransferQueue {
 				console.error('Не удалось сохранить очищенную очередь передачи:', error);
 			}
 		}
+		for (const removal of removals) {
+			const text = removal.message.includes(DIAGNOSTICS_REVISION)
+				? removal.message
+				: `${removal.message} ${diagnosticsMarker()}`;
+			this.sendLog(text, removal.state, removal.fileName, removal.id);
+		}
 	}
 
 	async stop(): Promise<void> {
 		this.running = false;
+		for (const timer of Array.from(this.progressTimers)) clearInterval(timer);
+		this.progressTimers.clear();
 		for (const token of Array.from(this.probeTokens)) token.cancel();
 		for (const wake of Array.from(this.waiters)) wake();
 		const tasks = Array.from(this.chains.values());
@@ -337,6 +413,7 @@ export class TransferQueue {
 		this.activeJobs.clear();
 		this.cleanupJobs.clear();
 		this.reservations.clear();
+		this.statusStates.clear();
 	}
 
 	async drainActiveCopies(): Promise<void> {
@@ -432,8 +509,8 @@ export class TransferQueue {
 			}
 			try {
 				const message = collision
-					? `Передача файла. Имя назначения занято, ожидание: ${prepared.destination}`
-					: 'Передача файла.';
+					? `Передача файла. Имя назначения занято, ожидание: ${prepared.destination}. ${diagnosticsMarker()}`
+					: `Передача файла. ${diagnosticsMarker()}`;
 				if (!this.sendLog(message, 'pending', prepared.fileName, id))
 					throw new Error('Не удалось сохранить журнал перед передачей файла');
 			} catch (error) {
@@ -630,6 +707,83 @@ export class TransferQueue {
 		return task;
 	}
 
+	private reportStatus(
+		record: PendingTransferJob,
+		key: string,
+		message: string,
+		force = false,
+	): void {
+		if (!this.running) return;
+		const now = Date.now();
+		let keys = this.statusStates.get(record.id);
+		if (!keys) {
+			keys = new Map();
+			this.statusStates.set(record.id, keys);
+		}
+		// Throttle per key, not only against the previous key. Readiness checks
+		// and EBUSY retries alternate; remembering only the last key would log
+		// on every poll.
+		const last = keys.get(key) || 0;
+		if (!force && now - last < this.statusHeartbeatMs) return;
+		keys.set(key, now);
+		const text = message.includes(DIAGNOSTICS_REVISION)
+			? message
+			: `${message} ${diagnosticsMarker()}`;
+		this.sendLog(text, 'pending', record.fileName, record.id);
+	}
+
+	private terminate(
+		record: PendingTransferJob,
+		message: string,
+		state: ILogItem['state'] = 'error',
+	): void {
+		this.release(record);
+		this.removeRecordQuietly(record.id);
+		const text = message.includes(DIAGNOSTICS_REVISION)
+			? message
+			: `${message} ${diagnosticsMarker()}`;
+		this.sendLog(text, state, record.fileName, record.id);
+	}
+
+	private missingOrReplacedMessage(
+		target: string,
+		error: unknown,
+		what: 'source' | 'claimed',
+	): string {
+		const code = errorCode(error);
+		if (code === 'EREPLACED')
+			return what === 'claimed'
+				? `Временный файл ${target} заменён новым файлом до отправки. Новый файл не изменён, задание снято.`
+				: `Исходный файл ${target} заменён новым файлом до копирования. Новый файл не изменён, задание снято.`;
+		if (code === 'ENOTFILE')
+			return `Путь ${target} больше не является обычным файлом. Новый объект не изменён, задание снято.`;
+		return `Файл ${target} больше не найден. Задание снято; новые файлы не изменены.`;
+	}
+
+	private startCopyHeartbeat(record: PendingTransferJob): () => void {
+		const startedAt = Date.now();
+		let stopped = false;
+		const timer = setInterval(() => {
+			if (stopped || !this.running) return;
+			// Elapsed-only heartbeat: no extra stat of the destination. Native
+			// CopyFile may preallocate the full size before content is complete,
+			// and queued SMB probes can saturate libuv while the copy is stuck.
+			this.reportStatus(
+				record,
+				'copy-progress',
+				`Копирование выполняется: ${elapsedSeconds(startedAt)} с.`,
+			);
+		}, this.copyHeartbeatIntervalMs);
+		if (typeof timer.unref === 'function') timer.unref();
+		this.progressTimers.add(timer);
+		return () => {
+			if (stopped) return;
+			stopped = true;
+			clearInterval(timer);
+			this.progressTimers.delete(timer);
+		};
+	}
+
 	private async deliver(record: PendingTransferJob): Promise<void> {
 		const phase = phaseOf(record);
 		if (phase === 'stage') {
@@ -649,6 +803,26 @@ export class TransferQueue {
 			return;
 		}
 		const claimed = record.claimedPath;
+		const startedAt = Date.now();
+		let readinessAttempts = 0;
+		let readinessStarted = false;
+		let renameAttempts = 0;
+		const reportReadinessWait = (reason: 'stability' | 'probe') => {
+			readinessAttempts++;
+			const elapsed = elapsedSeconds(startedAt);
+			if (reason === 'stability')
+				this.reportStatus(
+					record,
+					'stage-readiness-stability',
+					`Ожидание готовности перед временным переименованием: размер или время изменения ещё меняются (попытка ${readinessAttempts}, ${elapsed} с).`,
+				);
+			else
+				this.reportStatus(
+					record,
+					'stage-readiness-probe',
+					`Проверка готовности перед временным переименованием: проверяю отсутствие активного писателя (попытка ${readinessAttempts}, ${elapsed} с).`,
+				);
+		};
 		while (this.running) {
 			const original = this.statusOf(record.originalPath);
 			const claimedStatus = this.statusOf(claimed);
@@ -659,24 +833,45 @@ export class TransferQueue {
 				return;
 			}
 			if (original === 'missing') {
-				this.release(record);
-				this.removeRecordQuietly(record.id);
+				this.terminate(
+					record,
+					`Файл ${record.originalPath} больше не найден до временного переименования. Задание снято; новые файлы не изменены.`,
+				);
 				return;
 			}
 			try {
+				if (!readinessStarted) {
+					readinessStarted = true;
+					this.reportStatus(
+						record,
+						'stage-readiness-start',
+						`Проверка готовности перед временным переименованием. ${diagnosticsMarker()}`,
+						true,
+					);
+				}
 				const ready = await this.waitForReadiness(
 					record.originalPath,
 					record.identity,
+					reportReadinessWait,
 				);
 				if (!record.identity) record.identity = identityOfStat(ready);
 			} catch (error) {
 				if (!this.running) return;
 				if (isMissingError(error) || errorCode(error) === 'EREPLACED') {
-					this.release(record);
-					this.removeRecordQuietly(record.id);
+					this.terminate(
+						record,
+						this.missingOrReplacedMessage(record.originalPath, error, 'source'),
+					);
 					return;
 				}
 				if (isTransientFsError(error)) {
+					readinessAttempts++;
+					const code = errorCode(error) || 'unknown';
+					this.reportStatus(
+						record,
+						`stage-readiness-retry:${code}`,
+						`Ожидание готовности перед переименованием (попытка ${readinessAttempts}, ${elapsedSeconds(startedAt)} с): ${operationFailure('readiness', code, error)}.`,
+					);
 					await this.wait();
 					continue;
 				}
@@ -684,6 +879,13 @@ export class TransferQueue {
 				return;
 			}
 			try {
+				renameAttempts++;
+				this.reportStatus(
+					record,
+					'stage-rename-start',
+					`Переименовываю исходный файл во временный ${claimed} (попытка ${renameAttempts}).`,
+					renameAttempts === 1,
+				);
 				await fs.promises.rename(record.originalPath, claimed);
 				record.phase = 'waiting';
 				record.identity = fileIdentity(claimed) || record.identity;
@@ -692,12 +894,20 @@ export class TransferQueue {
 			} catch (error) {
 				if (!this.running) return;
 				if (isTransientFsError(error)) {
+					const code = errorCode(error) || 'unknown';
+					this.reportStatus(
+						record,
+						`stage-rename-retry:${code}`,
+						`Повтор временного переименования (попытка ${renameAttempts}, ${elapsedSeconds(startedAt)} с): ${operationFailure('rename', code, error)}. Исходный файл сохранён.`,
+					);
 					await this.wait();
 					continue;
 				}
 				if (isMissingError(error)) {
-					this.release(record);
-					this.removeRecordQuietly(record.id);
+					this.terminate(
+						record,
+						`Файл ${record.originalPath} исчез во время временного переименования. Задание снято; новые файлы не изменены.`,
+					);
 					return;
 				}
 				await this.abandonDirect(record, error);
@@ -707,12 +917,43 @@ export class TransferQueue {
 	}
 
 	private async deliverDirect(record: PendingTransferJob): Promise<void> {
+		const startedAt = Date.now();
+		let readinessAttempts = 0;
+		let readinessStarted = false;
+		let readinessConfirmed = false;
+		let copyAttempts = 0;
+		const reportReadinessWait = (reason: 'stability' | 'probe') => {
+			readinessAttempts++;
+			const elapsed = elapsedSeconds(startedAt);
+			if (reason === 'stability')
+				this.reportStatus(
+					record,
+					'readiness-stability',
+					`Ожидание готовности: размер или время изменения файла ещё меняются (попытка ${readinessAttempts}, ${elapsed} с).`,
+				);
+			else
+				this.reportStatus(
+					record,
+					'readiness-probe',
+					`Проверка готовности: проверяю отсутствие активного писателя (попытка ${readinessAttempts}, ${elapsed} с).`,
+				);
+		};
 		while (this.running) {
 			let before: fs.Stats;
 			try {
+				if (!readinessStarted) {
+					readinessStarted = true;
+					this.reportStatus(
+						record,
+						'readiness-start',
+						`Проверка готовности файла. ${diagnosticsMarker()}`,
+						true,
+					);
+				}
 				before = await this.waitForReadiness(
 					record.originalPath,
 					record.identity,
+					reportReadinessWait,
 				);
 			} catch (error) {
 				if (!this.running) return;
@@ -721,11 +962,20 @@ export class TransferQueue {
 					errorCode(error) === 'EREPLACED' ||
 					errorCode(error) === 'ENOTFILE'
 				) {
-					this.release(record);
-					this.removeRecordQuietly(record.id);
+					this.terminate(
+						record,
+						this.missingOrReplacedMessage(record.originalPath, error, 'source'),
+					);
 					return;
 				}
 				if (isTransientFsError(error)) {
+					readinessAttempts++;
+					const code = errorCode(error) || 'unknown';
+					this.reportStatus(
+						record,
+						`readiness-retry:${code}`,
+						`Ожидание готовности (попытка ${readinessAttempts}, ${elapsedSeconds(startedAt)} с): ${operationFailure('readiness', code, error)}.`,
+					);
 					await this.wait();
 					continue;
 				}
@@ -736,22 +986,51 @@ export class TransferQueue {
 				record.identity = identityOfStat(before);
 				this.updateRecordQuietly(record);
 			}
+			this.reportStatus(
+				record,
+				'readiness-ready',
+				'Готовность подтверждена. Начинаю копирование.',
+				!readinessConfirmed,
+			);
+			readinessConfirmed = true;
 			if (fs.existsSync(record.destination)) {
 				// Another job or an external file owns the complete target name.
+				this.reportStatus(
+					record,
+					'destination-occupied',
+					`Имя назначения занято, ожидание: ${record.destination}.`,
+					true,
+				);
 				await this.switchToStaged(record);
 				return;
 			}
+			copyAttempts++;
+			const copyStartedAt = Date.now();
+			this.reportStatus(
+				record,
+				'copy-start',
+				`Копирование в папку ${path.basename(path.dirname(record.destination))} начато (попытка ${copyAttempts}, ${before.size} байт).`,
+				copyAttempts === 1,
+			);
 			const critical = fs.promises.copyFile(
 				record.originalPath,
 				record.destination,
 				fs.constants.COPYFILE_EXCL,
 			);
 			this.activeCopies.add(critical);
+			const stopProgress = this.startCopyHeartbeat(record);
 			try {
 				await critical;
 			} catch (error) {
+				stopProgress();
 				if (!this.running) return;
 				if (isTransientFsError(error) && !fs.existsSync(record.destination)) {
+					const code = errorCode(error) || 'unknown';
+					this.reportStatus(
+						record,
+						`copy-retry:${code}`,
+						`Повтор копирования (попытка ${copyAttempts}, ${elapsedSeconds(copyStartedAt)} с): ${operationFailure('copyFile', code, error)}. Исходный файл сохранён.`,
+					);
 					await this.wait();
 					continue;
 				}
@@ -762,8 +1041,15 @@ export class TransferQueue {
 				await this.abandonDirect(record, error);
 				return;
 			} finally {
+				stopProgress();
 				this.activeCopies.delete(critical);
 			}
+			this.reportStatus(
+				record,
+				'copy-resolved',
+				`Копирование завершено (попытка ${copyAttempts}, ${elapsedSeconds(copyStartedAt)} с). Проверяю исходный файл после копирования.`,
+				true,
+			);
 			await this.afterDirectCopy(record, before);
 			return;
 		}
@@ -771,12 +1057,24 @@ export class TransferQueue {
 
 	private async afterDirectCopy(record: PendingTransferJob, before: fs.Stats): Promise<void> {
 		let after: fs.Stats;
+		this.reportStatus(
+			record,
+			'postcopy-stat-start',
+			'Копирование завершено. Читаю метаданные исходного файла после копирования.',
+			true,
+		);
 		try {
 			after = await fs.promises.stat(record.originalPath);
 		} catch {
 			// Copy already succeeded. A transient stat failure must not cause a
 			// second copy; persist delivered state from the pre-copy snapshot
 			// and verify the fingerprint again during cleanup.
+			this.reportStatus(
+				record,
+				'postcopy-stat-failed',
+				'Не удалось перечитать исходный файл после копирования; использую снимок до копирования.',
+				true,
+			);
 			await this.completeDelivery(
 				record,
 				record.identity || identityOfStat(before),
@@ -785,6 +1083,7 @@ export class TransferQueue {
 			return;
 		}
 		const afterIdentity = identityOfStat(after);
+		this.reportStatus(record, 'postcopy-stat-resolved', 'Исходный файл проверен после копирования.', true);
 		if (record.identity && afterIdentity !== record.identity) {
 			// A replacement arrived after the copy completed. Keep the delivered
 			// bytes and leave the new arrival for its own watcher event.
@@ -826,12 +1125,46 @@ export class TransferQueue {
 
 	private async deliverClaimed(record: PendingTransferJob): Promise<void> {
 		const claimed = record.claimedPath!;
+		const startedAt = Date.now();
+		let readinessAttempts = 0;
+		let readinessStarted = false;
+		let readinessConfirmed = false;
+		let copyAttempts = 0;
+		const reportReadinessWait = (reason: 'stability' | 'probe') => {
+			readinessAttempts++;
+			const elapsed = elapsedSeconds(startedAt);
+			if (reason === 'stability')
+				this.reportStatus(
+					record,
+					'claimed-readiness-stability',
+					`Ожидание готовности временного файла: размер или время изменения ещё меняются (попытка ${readinessAttempts}, ${elapsed} с).`,
+				);
+			else
+				this.reportStatus(
+					record,
+					'claimed-readiness-probe',
+					`Проверка готовности временного файла: проверяю отсутствие активного писателя (попытка ${readinessAttempts}, ${elapsed} с).`,
+				);
+		};
 		while (this.running) {
 			let before: fs.Stats;
 			try {
+				if (!readinessStarted) {
+					readinessStarted = true;
+					this.reportStatus(
+						record,
+						'claimed-readiness-start',
+						`Проверка готовности временного файла. ${diagnosticsMarker()}`,
+						true,
+					);
+				}
 				// Legacy jobs can be claimed while the producer still holds the
 				// file open across a SortTool restart. Probe the claimed path too.
-				before = await this.waitForReadiness(claimed, record.identity);
+				before = await this.waitForReadiness(
+					claimed,
+					record.identity,
+					reportReadinessWait,
+				);
 			} catch (error) {
 				if (!this.running) return;
 				if (
@@ -839,11 +1172,20 @@ export class TransferQueue {
 					errorCode(error) === 'EREPLACED' ||
 					errorCode(error) === 'ENOTFILE'
 				) {
-					this.release(record);
-					this.removeRecordQuietly(record.id);
+					this.terminate(
+						record,
+						this.missingOrReplacedMessage(claimed, error, 'claimed'),
+					);
 					return;
 				}
 				if (isTransientFsError(error)) {
+					readinessAttempts++;
+					const code = errorCode(error) || 'unknown';
+					this.reportStatus(
+						record,
+						`claimed-readiness-retry:${code}`,
+						`Ожидание готовности временного файла (попытка ${readinessAttempts}, ${elapsedSeconds(startedAt)} с): ${operationFailure('readiness', code, error)}.`,
+					);
 					await this.wait();
 					continue;
 				}
@@ -854,33 +1196,73 @@ export class TransferQueue {
 				await this.failClaimed(record, error);
 				return;
 			}
+			this.reportStatus(
+				record,
+				'claimed-readiness-ready',
+				'Готовность временного файла подтверждена. Начинаю копирование.',
+				!readinessConfirmed,
+			);
+			readinessConfirmed = true;
 			if (fs.existsSync(record.destination)) {
+				this.reportStatus(
+					record,
+					'destination-occupied',
+					`Имя назначения занято, ожидание: ${record.destination} (${elapsedSeconds(startedAt)} с).`,
+				);
 				await this.wait();
 				continue;
 			}
+			copyAttempts++;
+			const copyStartedAt = Date.now();
+			this.reportStatus(
+				record,
+				'claimed-copy-start',
+				`Копирование временного файла в папку ${path.basename(path.dirname(record.destination))} начато (попытка ${copyAttempts}, ${before.size} байт).`,
+				copyAttempts === 1,
+			);
 			const critical = fs.promises.copyFile(
 				claimed,
 				record.destination,
 				fs.constants.COPYFILE_EXCL,
 			);
 			this.activeCopies.add(critical);
+			const stopProgress = this.startCopyHeartbeat(record);
 			try {
 				await critical;
 			} catch (error) {
+				stopProgress();
 				if (!this.running) return;
 				if (fs.existsSync(record.destination) || errorCode(error) === 'EEXIST') {
+					this.reportStatus(
+						record,
+						'destination-occupied',
+						`Имя назначения занято, ожидание: ${record.destination} (${elapsedSeconds(startedAt)} с).`,
+					);
 					await this.wait();
 					continue;
 				}
 				if (isTransientFsError(error)) {
+					const code = errorCode(error) || 'unknown';
+					this.reportStatus(
+						record,
+						`claimed-copy-retry:${code}`,
+						`Повтор копирования временного файла (попытка ${copyAttempts}, ${elapsedSeconds(copyStartedAt)} с): ${operationFailure('copyFile', code, error)}. Исходный файл сохранён.`,
+					);
 					await this.wait();
 					continue;
 				}
 				await this.failClaimed(record, error);
 				return;
 			} finally {
+				stopProgress();
 				this.activeCopies.delete(critical);
 			}
+			this.reportStatus(
+				record,
+				'claimed-copy-resolved',
+				`Копирование временного файла завершено (попытка ${copyAttempts}, ${elapsedSeconds(copyStartedAt)} с). Проверяю временный файл после копирования.`,
+				true,
+			);
 			let after: fs.Stats;
 			try {
 				after = await fs.promises.stat(claimed);
@@ -889,6 +1271,12 @@ export class TransferQueue {
 				// stat failure must not unlink the delivered output or restore
 				// and copy the source again. Cleanup re-verifies the pre-copy
 				// fingerprint before deleting the claimed file.
+				this.reportStatus(
+					record,
+					'claimed-postcopy-stat-failed',
+					'Не удалось перечитать временный файл после копирования; использую снимок до копирования.',
+					true,
+				);
 				await this.completeDelivery(
 					record,
 					record.identity || identityOfStat(before),
@@ -896,6 +1284,12 @@ export class TransferQueue {
 				);
 				return;
 			}
+			this.reportStatus(
+				record,
+				'claimed-postcopy-stat-resolved',
+				'Временный файл проверен после копирования.',
+				true,
+			);
 			if (before.size !== after.size || before.mtimeMs !== after.mtimeMs) {
 				try {
 					await this.unlinkQuietly(record.destination);
@@ -941,7 +1335,21 @@ export class TransferQueue {
 			record.sourceMtimeMs = snapshot.mtimeMs;
 		}
 		this.remember(record);
+		this.reportStatus(
+			record,
+			'persist-start',
+			'Фиксирую завершение передачи в очереди.',
+			true,
+		);
 		const persisted = this.persistRecord(record);
+		this.reportStatus(
+			record,
+			persisted ? 'persist-end' : 'persist-failed',
+			persisted
+				? 'Состояние передачи зафиксировано.'
+				: 'Не удалось сохранить состояние передачи; повторю очистку.',
+			true,
+		);
 		this.release(record);
 		this.sendLog(
 			`Файл отправлен в папку ${path.basename(path.dirname(record.destination))}`,
@@ -1101,6 +1509,7 @@ export class TransferQueue {
 	private async waitForReadiness(
 		file: string,
 		expectedIdentity?: string,
+		onWait?: (reason: 'stability' | 'probe') => void,
 	): Promise<fs.Stats> {
 		let previous: { size: number; mtimeMs: number; at: number } | undefined;
 		while (this.running) {
@@ -1121,14 +1530,17 @@ export class TransferQueue {
 			if (changed) {
 				previous = { size: stat.size, mtimeMs: stat.mtimeMs, at: Date.now() };
 				if (this.readinessStabilityMs > 0) {
+					onWait?.('stability');
 					await this.wait();
 					continue;
 				}
 			} else if (Date.now() - previous!.at < this.readinessStabilityMs) {
+				onWait?.('stability');
 				await this.wait();
 				continue;
 			}
 			if (this.readinessProbe) {
+				onWait?.('probe');
 				await this.runProbe(file);
 				if (!this.running)
 					throw new ReadinessCancelledError('Проверка отменена');
@@ -1153,6 +1565,7 @@ export class TransferQueue {
 						mtimeMs: verified.mtimeMs,
 						at: Date.now(),
 					};
+					onWait?.('stability');
 					await this.wait();
 					continue;
 				}
@@ -1220,6 +1633,7 @@ export class TransferQueue {
 		delete jobs[id];
 		writePendingJobs(jobs);
 		this.knownSources.delete(id);
+		this.statusStates.delete(id);
 	}
 
 	private removeRecordQuietly(id: string): void {

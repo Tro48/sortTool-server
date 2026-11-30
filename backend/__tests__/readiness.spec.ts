@@ -156,6 +156,19 @@ describe('Windows exclusive readiness probe', () => {
 		expect(options.env.SORTTOOL_READY_PATH).toBe(file);
 	});
 
+	it('opens for read with FileShare.Read so benign readers do not block, while writers still conflict', async () => {
+		respond(null);
+		const probe = createWindowsReadinessProbe({ timeoutMs: 1000 });
+		await probe('C:\\jobs\\a.pdf', cancellation());
+		const args = execFileMock.mock.calls[0]![1] as string[];
+		const script = String(args[args.indexOf('-Command') + 1]);
+		expect(script).toContain('[System.IO.FileAccess]::Read');
+		expect(script).toContain('[System.IO.FileShare]::Read');
+		expect(script).not.toContain('[System.IO.FileShare]::None');
+		expect(script).not.toContain('[System.IO.FileShare]::Write');
+		expect(script).not.toContain('[System.IO.FileShare]::ReadWrite');
+	});
+
 	it('caps concurrent PowerShell processes', async () => {
 		const pending: Array<{ callback: Callback; child: Child }> = [];
 		execFileMock.mockImplementation((_file, _args, _options, callback) => {

@@ -145,6 +145,8 @@ export interface QueueConfiguration {
 	pollInterval?: number;
 	readinessProbe?: ReadinessProbe;
 	readinessStabilityMs?: number;
+	statusHeartbeatMs?: number;
+	copyHeartbeatIntervalMs?: number;
 }
 
 export function configureTransferQueue(
@@ -158,6 +160,8 @@ export function configureTransferQueue(
 		pollInterval: options.pollInterval,
 		readinessProbe: options.readinessProbe,
 		readinessStabilityMs: options.readinessStabilityMs,
+		statusHeartbeatMs: options.statusHeartbeatMs,
+		copyHeartbeatIntervalMs: options.copyHeartbeatIntervalMs,
 	} satisfies TransferQueueOptions);
 	return defaultQueue;
 }

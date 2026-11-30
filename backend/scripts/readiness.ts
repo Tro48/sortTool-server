@@ -28,12 +28,16 @@ const EXIT_UNAVAILABLE = 30;
 
 // Exit codes are intentionally explicit so a localized PowerShell message is
 // never used to decide whether a file is merely locked or the probe is broken.
+//
+// FileAccess.Read + FileShare.Read is deliberately not FileShare.None: the
+// share mode is two-way. Read sharing allows compatible existing readers while
+// any existing write access still conflicts with our read-only share mode.
 const POWERSHELL_SCRIPT = [
 	"$ErrorActionPreference = 'Stop'",
 	"$path = [System.Environment]::GetEnvironmentVariable('SORTTOOL_READY_PATH')",
 	'if (-not $path) { exit ' + EXIT_UNAVAILABLE + ' }',
 	'try {',
-	'  $stream = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)',
+	'  $stream = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)',
 	'  $stream.Dispose()',
 	'  exit ' + EXIT_READY,
 	'} catch {',
@@ -41,7 +45,8 @@ const POWERSHELL_SCRIPT = [
 	'  while ($exception.InnerException -ne $null) { $exception = $exception.InnerException }',
 	'  $hr = [System.Runtime.InteropServices.Marshal]::GetHRForException($exception)',
 	'  $win32 = $hr -band 0xFFFF',
-	'  if ($win32 -eq 32 -or $win32 -eq 33) { exit ' + EXIT_LOCKED + ' }',
+	'  if ($win32 -eq 32 -or $win32 -eq 33) { [Console]::Error.WriteLine("WIN32=" + $win32); exit ' + EXIT_LOCKED + ' }',
+	'  [Console]::Error.WriteLine("WIN32=" + $win32)',
 	'  exit ' + EXIT_UNAVAILABLE,
 	'}',
 ].join('\n');
