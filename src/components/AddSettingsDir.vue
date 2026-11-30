@@ -133,6 +133,14 @@ const handler = async () => {
 	color: var(--text-color);
 }
 
+.input-group :deep(.input-error-message) {
+	position: static;
+	block-size: auto;
+	margin-block-start: 2px;
+	line-height: 1.3;
+	overflow-wrap: anywhere;
+}
+
 .button {
 	inline-size: fit-content;
 	background-color: var(--active);
