@@ -3,8 +3,10 @@ import path from 'path';
 import type { Server } from 'socket.io';
 import type { ILogItem, SettingsFileData } from '../../src/types/types';
 import { readLogs, readSettings, writeLog } from './storage';
+import type { ReadinessProbe } from './readiness';
 import {
 	TransferQueue,
+	isTransientFsError,
 	type PreparedTransfer,
 	type TransferQueueOptions,
 } from './transferQueue';
@@ -108,7 +110,11 @@ async function prepareTransfer(file: string, io: Server): Promise<PreparedTransf
 	if (settings.ignoredNames.includes(fileName)) return null;
 	try {
 		if (!(await fs.promises.lstat(file)).isFile()) return null;
-	} catch {
+	} catch (error) {
+		// A metadata lock on SMB is transient; let the queue keep retrying
+		// without waiting for another watcher event. Missing paths, directories
+		// and unsupported entries are still ignored.
+		if (isTransientFsError(error)) throw error;
 		return null;
 	}
 	let destination: string;
@@ -135,22 +141,30 @@ async function prepareTransfer(file: string, io: Server): Promise<PreparedTransf
 	return { fileName, destination };
 }
 
+export interface QueueConfiguration {
+	pollInterval?: number;
+	readinessProbe?: ReadinessProbe;
+	readinessStabilityMs?: number;
+}
+
 export function configureTransferQueue(
 	io: Server,
-	options: { pollInterval?: number } = {},
+	options: QueueConfiguration = {},
 ): TransferQueue {
 	defaultQueue = new TransferQueue({
 		prepare: (file) => prepareTransfer(file, io),
 		sendLog: (message, state, fileName, id) =>
 			sendLog(message, state, fileName, io, id),
 		pollInterval: options.pollInterval,
+		readinessProbe: options.readinessProbe,
+		readinessStabilityMs: options.readinessStabilityMs,
 	} satisfies TransferQueueOptions);
 	return defaultQueue;
 }
 
 export function getTransferQueue(
 	io: Server,
-	options: { pollInterval?: number } = {},
+	options: QueueConfiguration = {},
 ): TransferQueue {
 	if (!defaultQueue) return configureTransferQueue(io, options);
 	return defaultQueue;

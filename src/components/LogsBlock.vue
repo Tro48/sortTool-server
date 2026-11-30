@@ -11,43 +11,65 @@ const logs = useLogs();
 const socket = useSocket();
 const { getLogsList, isLoading, isClearingLogs, error } = storeToRefs(logs);
 const showClearConfirm = ref(false);
+const HISTORY_RESYNC_INTERVAL = 15000;
 
 function clearHistory() {
 	return logs.clearLogs();
 }
 
+let refreshingHistory = false;
+async function refreshHistory() {
+	if (refreshingHistory) return;
+	refreshingHistory = true;
+	try {
+		await logs.fetchGetAllLogs(true);
+	} finally {
+		refreshingHistory = false;
+	}
+}
+
 let unsubscribe = () => {};
 let unsubscribeCleared = () => {};
+let unsubscribeConnect = () => {};
+let resyncTimer: number | undefined;
 onMounted(() => {
 	unsubscribe = socket.onLog(logs.setLogItem);
 	unsubscribeCleared = socket.onLogsCleared(logs.handleLogsCleared);
+	unsubscribeConnect = socket.onConnect(refreshHistory);
 	logs.fetchGetAllLogs();
+	// A bounded, background-only fallback for missed events. It never replaces
+	// live events and is cancelled together with the socket listeners.
+	resyncTimer = window.setInterval(refreshHistory, HISTORY_RESYNC_INTERVAL);
 });
 onUnmounted(() => {
 	unsubscribe();
 	unsubscribeCleared();
+	unsubscribeConnect();
+	if (resyncTimer !== undefined) window.clearInterval(resyncTimer);
 });
 </script>
 <template>
 	<section class="section">
-		<div class="logs-toolbar">
-			<button
-				type="button"
-				class="clear-logs-button"
-				:disabled="isClearingLogs"
-				@click="showClearConfirm = true"
-			>
-				Очистить логи
-			</button>
-		</div>
 		<h4 class="section-header">
 			<span class="log-name">Имя</span>
 			<span class="log-state">Состояние</span>
-			<span class="log-message">Сообщение</span>
+			<span class="log-message message-header">
+				<span>Сообщение</span>
+				<button
+					type="button"
+					class="clear-logs-button"
+					:disabled="isClearingLogs"
+					aria-label="Очистить логи"
+					title="Очистить логи"
+					@click="showClearConfirm = true"
+				>
+					<v-icon icon="mdi-trash-can-outline" aria-hidden="true" />
+				</button>
+			</span>
 		</h4>
 		<p v-if="error" role="alert">{{ error }}</p>
 		<div class="logs-list-container">
-			<ul v-if="isLoading" class="logs-list">
+			<ul v-if="isLoading && getLogsList.length === 0" class="logs-list">
 				<Skeleton v-for="n in 21" :key="'skeleton-' + n" />
 			</ul>
 			<ul v-else-if="getLogsList.length > 0" class="logs-list">
@@ -76,19 +98,24 @@ onUnmounted(() => {
 	</section>
 </template>
 <style scoped>
-.logs-toolbar {
+.message-header {
 	display: flex;
-	justify-content: flex-end;
-	inline-size: var(--inline-size-full);
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--gap-page);
+	min-inline-size: 0;
 }
 
 .clear-logs-button {
-	padding: var(--padding-input);
-	border: 1px solid var(--bg-color);
-	border-radius: var(--br-page);
-	background-color: var(--bg-color-section);
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	flex: 0 0 auto;
+	margin-inline-start: auto;
+	padding: 2px;
+	border: none;
+	background: transparent;
 	color: var(--text-color);
-	box-shadow: var(--shadow);
 	cursor: pointer;
 }
 

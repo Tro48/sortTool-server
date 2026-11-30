@@ -268,7 +268,7 @@ describe('waiting transfer queue', () => {
 		expect(readJobs()).toEqual({});
 	});
 
-	it('does not delete an unrelated destination when the exclusive copy itself fails', async () => {
+	it('keeps an unrelated destination when an exclusive copy fails and later delivers without overwrite', async () => {
 		const source = path.join(root, 'input', 'job_CMYK.pdf');
 		const destination = path.join(root, 'output', 'press', 'job_CMYK.pdf');
 		fs.writeFileSync(source, 'mine');
@@ -278,9 +278,17 @@ describe('waiting transfer queue', () => {
 			fs.writeFileSync(to, 'external');
 			throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
 		});
-		await utils.copyFile(source, io);
-		expect(fs.readFileSync(destination, 'utf8')).toBe('external');
-		expect(fs.readFileSync(source, 'utf8')).toBe('mine');
+		const sending = utils.copyFile(source, io);
+		await vi.waitFor(
+			() => {
+				expect(fs.readFileSync(destination, 'utf8')).toBe('external');
+				expect(Object.keys(readJobs())).toHaveLength(1);
+			},
+			{ timeout: 3000, interval: 10 },
+		);
+		fs.unlinkSync(destination);
+		await sending;
+		expect(fs.readFileSync(destination, 'utf8')).toBe('mine');
 		expect(readJobs()).toEqual({});
 	});
 

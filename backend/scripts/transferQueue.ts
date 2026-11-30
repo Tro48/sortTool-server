@@ -2,6 +2,12 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { ILogItem, PendingTransferJob } from '../../src/types/types';
+import {
+	ReadinessCancelledError,
+	createDefaultReadinessProbe,
+	type ReadinessCancellation,
+	type ReadinessProbe,
+} from './readiness';
 import { atomicWriteJson, isRecord, jobsDir } from './storage';
 
 export interface PreparedTransfer {
@@ -21,20 +27,77 @@ export interface TransferQueueOptions {
 	prepare: PrepareTransfer;
 	sendLog: LogTransfer;
 	pollInterval?: number;
+	readinessProbe?: ReadinessProbe;
+	readinessStabilityMs?: number;
+}
+
+type TransferPhase = NonNullable<PendingTransferJob['phase']>;
+type FileStatus = 'file' | 'missing' | 'unavailable' | 'other';
+
+const PHASES: TransferPhase[] = ['copy', 'stage', 'waiting', 'delete'];
+
+function phaseOf(job: PendingTransferJob): TransferPhase {
+	return job.phase || 'waiting';
+}
+
+function errorCode(error: unknown): string {
+	return (error as NodeJS.ErrnoException)?.code || '';
+}
+
+// EBUSY is reported by Windows for files still being written or shared.
+// EPERM covers sharing violations; EACCES is also transient on SMB shares.
+export function isTransientFsError(error: unknown): boolean {
+	return ['EBUSY', 'EPERM', 'EACCES', 'EAGAIN', 'ETXTBSY', 'ETIMEDOUT'].includes(
+		errorCode(error),
+	);
+}
+
+function isMissingError(error: unknown): boolean {
+	return errorCode(error) === 'ENOENT';
+}
+
+function identityOfStat(stat: fs.Stats): string {
+	if (stat.dev || stat.ino) return `${stat.dev}:${stat.ino}`;
+	return `${stat.birthtimeMs}:${stat.size}`;
+}
+
+function fileIdentity(file: string): string {
+	try {
+		return identityOfStat(fs.lstatSync(file));
+	} catch {
+		return '';
+	}
 }
 
 function validatePendingJob(value: unknown): value is PendingTransferJob {
 	if (!isRecord(value)) return false;
-	for (const key of ['id', 'fileName', 'originalPath', 'claimedPath', 'destination', 'createdAt'])
+	for (const key of ['id', 'fileName', 'originalPath', 'destination', 'createdAt'])
 		if (typeof value[key] !== 'string' || !value[key]) return false;
 	const job = value as unknown as PendingTransferJob;
-	return (
-		path.isAbsolute(job.originalPath) &&
-		path.isAbsolute(job.claimedPath) &&
-		path.isAbsolute(job.destination) &&
-		path.basename(job.claimedPath).startsWith('.sorttool-') &&
-		path.basename(job.claimedPath).endsWith('.pending')
-	);
+	const phase = job.phase;
+	if (
+		!path.isAbsolute(job.originalPath) ||
+		!path.isAbsolute(job.destination) ||
+		(phase !== undefined && !PHASES.includes(phase))
+	)
+		return false;
+	if (job.claimedPath !== undefined) {
+		if (typeof job.claimedPath !== 'string' || !path.isAbsolute(job.claimedPath)) return false;
+		if (
+			!path.basename(job.claimedPath).startsWith('.sorttool-') ||
+			!path.basename(job.claimedPath).endsWith('.pending')
+		)
+			return false;
+	}
+	if (job.identity !== undefined && typeof job.identity !== 'string') return false;
+	if (job.sourceSize !== undefined && typeof job.sourceSize !== 'number') return false;
+	if (job.sourceMtimeMs !== undefined && typeof job.sourceMtimeMs !== 'number')
+		return false;
+	// Legacy records had no phase and always owned a claimed file. New
+	// staged/waiting jobs must also have one; direct-copy jobs must not.
+	if ((phase === undefined || phase === 'waiting' || phase === 'stage') && !job.claimedPath)
+		return false;
+	return true;
 }
 
 function loadPendingJobs(): {
@@ -105,30 +168,52 @@ interface Intake {
 	superseded: boolean;
 }
 
-function fileIdentity(file: string): string {
-	try {
-		const stat = fs.lstatSync(file);
-		if (stat.dev || stat.ino) return `${stat.dev}:${stat.ino}`;
-		return `${stat.birthtimeMs}:${stat.size}`;
-	} catch {
-		return '';
-	}
+interface ProbeToken extends ReadinessCancellation {
+	cancelled: boolean;
+	promise: Promise<void>;
+	cancel: () => void;
 }
 
 export class TransferQueue {
 	private readonly sendLog: LogTransfer;
 	private readonly prepare: PrepareTransfer;
 	private readonly pollInterval: number;
+	private readonly readinessProbe: ReadinessProbe | undefined;
+	private readonly readinessStabilityMs: number;
+	private readonly probeTokens = new Set<ProbeToken>();
 	private running = false;
 	private readonly intakes = new Map<string, Intake>();
 	private readonly chains = new Map<string, Promise<void>>();
 	private readonly activeCopies = new Set<Promise<void>>();
 	private readonly waiters = new Set<() => void>();
+	private readonly reservations = new Map<string, Set<string>>();
+	private readonly activeJobs = new Map<string, Promise<void>>();
+	private readonly cleanupJobs = new Map<string, Promise<void>>();
+	private readonly knownSources = new Map<
+		string,
+		{
+			originalPath: string;
+			identity: string;
+			phase: TransferPhase;
+			sourceSize?: number;
+			sourceMtimeMs?: number;
+		}
+	>();
 
 	constructor(options: TransferQueueOptions) {
 		this.sendLog = options.sendLog;
 		this.prepare = options.prepare;
 		this.pollInterval = options.pollInterval && options.pollInterval > 0 ? options.pollInterval : 500;
+		this.readinessProbe =
+			options.readinessProbe === undefined
+				? createDefaultReadinessProbe()
+				: options.readinessProbe;
+		const defaultStability =
+			this.readinessProbe && process.platform === 'win32' ? 1000 : 0;
+		this.readinessStabilityMs =
+			options.readinessStabilityMs !== undefined && options.readinessStabilityMs >= 0
+				? options.readinessStabilityMs
+				: defaultStability;
 	}
 
 	get isRunning(): boolean {
@@ -143,32 +228,70 @@ export class TransferQueue {
 		const jobs = loaded.jobs;
 		let changed = loaded.changed;
 		for (const [id, job] of Object.entries(jobs)) {
-			let owned = false;
-			let missing = false;
-			try {
-				owned = fs.lstatSync(job.claimedPath).isFile();
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code === 'ENOENT') missing = true;
-				else {
+			const phase = phaseOf(job);
+			let remove = false;
+			if (phase === 'stage') {
+				// A crash can happen after rename but before the phase update.
+				// In that case the claimed file is authoritative for the old job.
+				const claimed = job.claimedPath ? this.statusOf(job.claimedPath) : 'missing';
+				if (claimed === 'file') {
+					job.phase = 'waiting';
+					changed = true;
+					if (!job.identity) {
+						job.identity = fileIdentity(job.claimedPath!);
+						changed = true;
+					}
+				} else {
+					const original = this.statusOf(job.originalPath);
+					if (original === 'missing') remove = true;
+					else if (original !== 'file')
+						console.error(
+							`Задание ${id} временно недоступно, запись сохранена: ${job.originalPath}`,
+						);
+				}
+			} else if (phase === 'waiting') {
+				const status = job.claimedPath ? this.statusOf(job.claimedPath) : 'missing';
+				if (status === 'missing') remove = true;
+				else if (status !== 'file')
 					console.error(
 						`Задание ${id} временно недоступно, запись сохранена: ${job.claimedPath}`,
-						error,
 					);
-					continue;
+				if (!remove && !job.identity) {
+					job.identity = fileIdentity(job.claimedPath!);
+					changed = true;
+				}
+			} else if (phase === 'copy') {
+				const status = this.statusOf(job.originalPath);
+				if (status === 'missing') remove = true;
+				else if (status !== 'file')
+					console.error(
+						`Задание ${id} временно недоступно, запись сохранена: ${job.originalPath}`,
+					);
+				if (!remove && !job.identity) {
+					job.identity = fileIdentity(job.originalPath);
+					changed = true;
+				}
+			} else {
+				const target = job.claimedPath || job.originalPath;
+				const status = this.statusOf(target);
+				if (status === 'missing') remove = true;
+				else if (status !== 'file')
+					console.error(`Задание ${id} временно недоступно, запись сохранена: ${target}`);
+				if (!remove && !job.identity) {
+					job.identity = fileIdentity(target);
+					changed = true;
 				}
 			}
-			if (!owned) {
-				if (missing) {
-					delete jobs[id];
-					changed = true;
-				} else {
-					console.error(
-						`Задание ${id} не является файлом, запись сохранена: ${job.claimedPath}`,
-					);
-				}
+			if (remove) {
+				delete jobs[id];
+				changed = true;
 				continue;
 			}
-			this.schedule(job);
+			this.reserve(job);
+			this.remember(job);
+			const staging =
+				phaseOf(job) === 'stage' ? this.stage(job) : undefined;
+			this.scheduleJob(job, staging);
 		}
 		if (changed) {
 			try {
@@ -181,15 +304,23 @@ export class TransferQueue {
 
 	async stop(): Promise<void> {
 		this.running = false;
+		for (const token of Array.from(this.probeTokens)) token.cancel();
 		for (const wake of Array.from(this.waiters)) wake();
 		const tasks = Array.from(this.chains.values());
 		const copies = Array.from(this.activeCopies);
 		const intakes = Array.from(this.intakes.values()).map((intake) => intake.promise);
+		const jobs = Array.from(this.activeJobs.values());
+		const cleanups = Array.from(this.cleanupJobs.values());
 		await Promise.all(tasks.map((task) => task.catch(() => {})));
 		await Promise.all(copies.map((copy) => copy.catch(() => {})));
 		await Promise.all(intakes.map((intake) => intake.catch(() => {})));
+		await Promise.all(jobs.map((job) => job.catch(() => {})));
+		await Promise.all(cleanups.map((job) => job.catch(() => {})));
 		this.chains.clear();
 		this.intakes.clear();
+		this.activeJobs.clear();
+		this.cleanupJobs.clear();
+		this.reservations.clear();
 	}
 
 	async drainActiveCopies(): Promise<void> {
@@ -204,14 +335,20 @@ export class TransferQueue {
 		const key = path.resolve(file);
 		const identity = fileIdentity(file);
 		const existing = this.intakes.get(key);
+		const changedDelivered = this.hasChangedDeliveredVersion(file, identity);
 		if (
 			existing &&
+			!changedDelivered &&
 			(!identity || !existing.identity || identity === existing.identity)
 		)
 			return existing.promise;
 		if (existing) existing.superseded = true;
 		if (!this.running) this.start();
 		if (!this.running) return Promise.resolve();
+		// A delayed watcher event or the initial directory scan after restart
+		// can report a source whose job has already been delivered and is only
+		// waiting for source cleanup. Never turn that into a second print job.
+		if (this.isKnownSource(file, identity)) return Promise.resolve();
 		const pending = deferred();
 		const intake: Intake = { promise: pending.promise, identity, superseded: false };
 		this.intakes.set(key, intake);
@@ -231,9 +368,18 @@ export class TransferQueue {
 		pending: { promise: Promise<void>; resolve: () => void },
 		intake: Intake,
 	): Promise<void> {
-		let claimed = false;
 		try {
-			const prepared = await this.prepare(file);
+			let prepared: PreparedTransfer | null = null;
+			while (this.running) {
+				try {
+					prepared = await this.prepare(file);
+					break;
+				} catch (error) {
+					if (!this.running) return;
+					if (!isTransientFsError(error)) throw error;
+					await this.wait();
+				}
+			}
 			if (!prepared || !this.running) return;
 			if (intake.superseded) return;
 			const currentIdentity = fileIdentity(file);
@@ -242,13 +388,25 @@ export class TransferQueue {
 				return;
 			}
 			const id = crypto.randomBytes(8).toString('hex');
+			const destinationKey = this.destinationKey(prepared.destination);
+			const collision =
+				this.hasReservation(destinationKey) || fs.existsSync(prepared.destination);
 			const record: PendingTransferJob = {
 				id,
 				fileName: prepared.fileName,
 				originalPath: file,
-				claimedPath: path.join(path.dirname(file), `.sorttool-${id}.pending`),
 				destination: prepared.destination,
 				createdAt: new Date().toISOString(),
+				phase: collision ? 'stage' : 'copy',
+				...(currentIdentity ? { identity: currentIdentity } : {}),
+				...(collision
+					? {
+							claimedPath: path.join(
+								path.dirname(file),
+								`.sorttool-${id}.pending`,
+							),
+						}
+					: {}),
 			};
 			try {
 				this.addRecord(record);
@@ -257,51 +415,22 @@ export class TransferQueue {
 				return;
 			}
 			try {
-				if (
-					!this.sendLog(
-						`Передача файла. Временный путь: ${record.claimedPath}`,
-						'pending',
-						prepared.fileName,
-						id,
-					)
-				)
+				const message = collision
+					? `Передача файла. Имя назначения занято, ожидание: ${prepared.destination}`
+					: 'Передача файла.';
+				if (!this.sendLog(message, 'pending', prepared.fileName, id))
 					throw new Error('Не удалось сохранить журнал перед передачей файла');
-				const beforeClaim = fileIdentity(file);
-				if (
-					intake.superseded ||
-					(intake.identity && beforeClaim && beforeClaim !== intake.identity)
-				) {
-					this.removeRecordQuietly(id);
-					this.sendLog(
-						'Исходный файл заменён новым поступлением. Задание перезапущено.',
-						'error',
-						prepared.fileName,
-						id,
-					);
-					if (!intake.superseded) this.restartIntake(key, file, intake);
-					return;
-				}
-				await fs.promises.rename(file, record.claimedPath);
-				claimed = true;
 			} catch (error) {
 				this.removeRecordQuietly(id);
-				if (fs.existsSync(record.claimedPath) && !fs.existsSync(file)) {
-					try {
-						await fs.promises.rename(record.claimedPath, file);
-					} catch {
-						// Keeping the claimed file is safer than overwriting a new arrival.
-					}
-				}
-				this.sendLog(
-					`Ошибка отправки: ${error}. Исходный файл сохранён.`,
-					'error',
-					prepared.fileName,
-					id,
-				);
+				this.reportIntakeError(prepared.fileName, error);
 				return;
 			}
-			if (claimed && this.intakes.get(key) === intake) this.intakes.delete(key);
-			await this.scheduleAndWait(record);
+			// Reserve before any await so two intakes cannot both decide that
+			// the same complete destination name is free. Staging starts
+			// immediately; only delivery is serialized per complete name.
+			this.reserve(record);
+			const staging = collision ? this.stage(record) : undefined;
+			await this.scheduleJob(record, staging);
 		} catch (error) {
 			this.reportIntakeError(path.basename(file), error);
 		} finally {
@@ -310,55 +439,696 @@ export class TransferQueue {
 		}
 	}
 
-	private schedule(record: PendingTransferJob): void {
-		const previous = this.chains.get(record.destination);
-		const task = (previous ? previous.catch(() => {}) : Promise.resolve()).then(() =>
-			this.deliver(record),
-		);
-		this.chains.set(record.destination, task);
-		const clear = () => {
-			if (this.chains.get(record.destination) === task)
-				this.chains.delete(record.destination);
-		};
-		void task.then(clear, clear);
+	private destinationKey(destination: string): string {
+		const normalized = path.resolve(destination);
+		return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 	}
 
-	private scheduleAndWait(record: PendingTransferJob): Promise<void> {
-		const previous = this.chains.get(record.destination);
-		const task = (previous ? previous.catch(() => {}) : Promise.resolve()).then(() =>
-			this.deliver(record),
+	private samePath(left: string, right: string): boolean {
+		const a = path.resolve(left);
+		const b = path.resolve(right);
+		return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+	}
+
+	private remember(record: PendingTransferJob): void {
+		if (!record.identity) return;
+		this.knownSources.set(record.id, {
+			originalPath: path.resolve(record.originalPath),
+			identity: record.identity,
+			phase: phaseOf(record),
+			sourceSize: record.sourceSize,
+			sourceMtimeMs: record.sourceMtimeMs,
+		});
+	}
+
+	private sourceSnapshot(file: string): { size: number; mtimeMs: number } | undefined {
+		try {
+			const stat = fs.lstatSync(file);
+			return stat.isFile() ? { size: stat.size, mtimeMs: stat.mtimeMs } : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	private sameDeliveredVersion(
+		file: string,
+		record: {
+			phase?: TransferPhase;
+			sourceSize?: number;
+			sourceMtimeMs?: number;
+		},
+	): boolean {
+		if (record.phase !== 'delete' || record.sourceSize === undefined) return true;
+		const current = this.sourceSnapshot(file);
+		if (!current) return true;
+		if (current.size !== record.sourceSize) return false;
+		return (
+			record.sourceMtimeMs === undefined ||
+			current.mtimeMs === record.sourceMtimeMs
 		);
-		this.chains.set(record.destination, task);
+	}
+
+	private hasChangedDeliveredVersion(file: string, identity: string): boolean {
+		if (!identity) return false;
+		const current = this.sourceSnapshot(file);
+		if (!current) return false;
+		const changed = (record: {
+			originalPath: string;
+			identity?: string;
+			phase?: TransferPhase;
+			sourceSize?: number;
+			sourceMtimeMs?: number;
+		}) =>
+			record.phase === 'delete' &&
+			record.identity === identity &&
+			record.sourceSize !== undefined &&
+			this.samePath(record.originalPath, file) &&
+			(current.size !== record.sourceSize ||
+				(record.sourceMtimeMs !== undefined &&
+					current.mtimeMs !== record.sourceMtimeMs));
+		for (const info of this.knownSources.values()) if (changed(info)) return true;
+		try {
+			for (const job of Object.values(readPendingJobs())) if (changed(job)) return true;
+		} catch {
+			// The normal intake path reports a blocked manifest.
+		}
+		return false;
+	}
+
+	private isKnownSource(file: string, identity: string): boolean {
+		if (!identity) return false;
+		for (const info of this.knownSources.values()) {
+			if (
+				info.identity === identity &&
+				this.samePath(info.originalPath, file) &&
+				this.sameDeliveredVersion(file, info)
+			)
+				return true;
+		}
+		try {
+			const jobs = readPendingJobs();
+			for (const job of Object.values(jobs)) {
+				if (
+					job.identity === identity &&
+					this.samePath(job.originalPath, file) &&
+					this.sameDeliveredVersion(file, job)
+				)
+					return true;
+			}
+		} catch {
+			// A blocked/corrupt manifest is handled by the normal intake path.
+		}
+		return false;
+	}
+
+	private hasReservation(destinationKey: string): boolean {
+		return (this.reservations.get(destinationKey)?.size || 0) > 0;
+	}
+
+	private reserve(record: PendingTransferJob): void {
+		if (phaseOf(record) === 'delete') return;
+		const key = this.destinationKey(record.destination);
+		let ids = this.reservations.get(key);
+		if (!ids) {
+			ids = new Set();
+			this.reservations.set(key, ids);
+		}
+		ids.add(record.id);
+	}
+
+	private release(record: PendingTransferJob): void {
+		const key = this.destinationKey(record.destination);
+		const ids = this.reservations.get(key);
+		if (!ids) return;
+		ids.delete(record.id);
+		if (ids.size === 0) this.reservations.delete(key);
+	}
+
+	private scheduleJob(
+		record: PendingTransferJob,
+		readiness?: Promise<void>,
+	): Promise<void> {
+		if (phaseOf(record) === 'delete') return this.scheduleCleanup(record);
+		const active = this.activeJobs.get(record.id);
+		if (active) return active;
+		const key = this.destinationKey(record.destination);
+		const previous = this.chains.get(key);
+		const task = (previous ? previous.catch(() => {}) : Promise.resolve())
+			.then(() => readiness)
+			.then(() => this.deliver(record));
+		this.chains.set(key, task);
+		const clearChain = () => {
+			if (this.chains.get(key) === task) this.chains.delete(key);
+		};
+		void task.then(clearChain, clearChain);
+		this.activeJobs.set(record.id, task);
+		const clearJob = () => {
+			if (this.activeJobs.get(record.id) === task) this.activeJobs.delete(record.id);
+		};
+		void task.then(clearJob, clearJob);
+		return task;
+	}
+
+	private scheduleCleanup(record: PendingTransferJob): Promise<void> {
+		const active = this.cleanupJobs.get(record.id);
+		if (active) return active;
+		const task = (async () => {
+			while (this.running) {
+				// Never delete based on a delete-only phase that is not durable:
+				// a restart could otherwise replay the old copy phase.
+				if (!this.persistRecord(record)) {
+					if (!this.running) return;
+					await this.wait();
+					continue;
+				}
+				if (await this.tryDeleteOnce(record)) return;
+				if (!this.running) return;
+				await this.wait();
+			}
+		})();
+		this.cleanupJobs.set(record.id, task);
 		const clear = () => {
-			if (this.chains.get(record.destination) === task)
-				this.chains.delete(record.destination);
+			if (this.cleanupJobs.get(record.id) === task) this.cleanupJobs.delete(record.id);
 		};
 		void task.then(clear, clear);
 		return task;
 	}
 
 	private async deliver(record: PendingTransferJob): Promise<void> {
+		const phase = phaseOf(record);
+		if (phase === 'stage') {
+			await this.stage(record);
+			if (phaseOf(record) === 'waiting' && this.running)
+				await this.deliverClaimed(record);
+		} else if (phase === 'waiting') {
+			await this.deliverClaimed(record);
+		} else if (phase === 'copy') {
+			await this.deliverDirect(record);
+		}
+	}
+
+	private async stage(record: PendingTransferJob): Promise<void> {
+		if (!record.claimedPath) {
+			await this.abandonDirect(record, new Error('Не задан временный путь передачи'));
+			return;
+		}
+		const claimed = record.claimedPath;
 		while (this.running) {
-			if (fs.existsSync(record.destination)) {
-				await this.wait();
-				continue;
+			const original = this.statusOf(record.originalPath);
+			const claimedStatus = this.statusOf(claimed);
+			if (claimedStatus === 'file') {
+				record.phase = 'waiting';
+				if (!record.identity) record.identity = fileIdentity(claimed);
+				this.updateRecordQuietly(record);
+				return;
 			}
-			const critical = this.copyAndFinalize(record);
+			if (original === 'missing') {
+				this.release(record);
+				this.removeRecordQuietly(record.id);
+				return;
+			}
+			try {
+				const ready = await this.waitForReadiness(
+					record.originalPath,
+					record.identity,
+				);
+				if (!record.identity) record.identity = identityOfStat(ready);
+			} catch (error) {
+				if (!this.running) return;
+				if (isMissingError(error) || errorCode(error) === 'EREPLACED') {
+					this.release(record);
+					this.removeRecordQuietly(record.id);
+					return;
+				}
+				if (isTransientFsError(error)) {
+					await this.wait();
+					continue;
+				}
+				await this.abandonDirect(record, error);
+				return;
+			}
+			try {
+				await fs.promises.rename(record.originalPath, claimed);
+				record.phase = 'waiting';
+				record.identity = fileIdentity(claimed) || record.identity;
+				this.updateRecordQuietly(record);
+				return;
+			} catch (error) {
+				if (!this.running) return;
+				if (isTransientFsError(error)) {
+					await this.wait();
+					continue;
+				}
+				if (isMissingError(error)) {
+					this.release(record);
+					this.removeRecordQuietly(record.id);
+					return;
+				}
+				await this.abandonDirect(record, error);
+				return;
+			}
+		}
+	}
+
+	private async deliverDirect(record: PendingTransferJob): Promise<void> {
+		while (this.running) {
+			let before: fs.Stats;
+			try {
+				before = await this.waitForReadiness(
+					record.originalPath,
+					record.identity,
+				);
+			} catch (error) {
+				if (!this.running) return;
+				if (
+					isMissingError(error) ||
+					errorCode(error) === 'EREPLACED' ||
+					errorCode(error) === 'ENOTFILE'
+				) {
+					this.release(record);
+					this.removeRecordQuietly(record.id);
+					return;
+				}
+				if (isTransientFsError(error)) {
+					await this.wait();
+					continue;
+				}
+				await this.abandonDirect(record, error);
+				return;
+			}
+			if (!record.identity) {
+				record.identity = identityOfStat(before);
+				this.updateRecordQuietly(record);
+			}
+			if (fs.existsSync(record.destination)) {
+				// Another job or an external file owns the complete target name.
+				await this.switchToStaged(record);
+				return;
+			}
+			const critical = fs.promises.copyFile(
+				record.originalPath,
+				record.destination,
+				fs.constants.COPYFILE_EXCL,
+			);
 			this.activeCopies.add(critical);
 			try {
 				await critical;
 			} catch (error) {
-				const code = (error as NodeJS.ErrnoException).code;
-				if (code === 'EEXIST') continue;
-				await this.fail(record, error);
+				if (!this.running) return;
+				if (isTransientFsError(error) && !fs.existsSync(record.destination)) {
+					await this.wait();
+					continue;
+				}
+				if (fs.existsSync(record.destination) || errorCode(error) === 'EEXIST') {
+					await this.switchToStaged(record);
+					return;
+				}
+				await this.abandonDirect(record, error);
+				return;
 			} finally {
 				this.activeCopies.delete(critical);
 			}
+			await this.afterDirectCopy(record, before);
 			return;
 		}
 	}
 
+	private async afterDirectCopy(record: PendingTransferJob, before: fs.Stats): Promise<void> {
+		let after: fs.Stats;
+		try {
+			after = await fs.promises.stat(record.originalPath);
+		} catch {
+			// Copy already succeeded. A transient stat failure must not cause a
+			// second copy; persist delivered state from the pre-copy snapshot
+			// and verify the fingerprint again during cleanup.
+			await this.completeDelivery(
+				record,
+				record.identity || identityOfStat(before),
+				{ size: before.size, mtimeMs: before.mtimeMs },
+			);
+			return;
+		}
+		const afterIdentity = identityOfStat(after);
+		if (record.identity && afterIdentity !== record.identity) {
+			// A replacement arrived after the copy completed. Keep the delivered
+			// bytes and leave the new arrival for its own watcher event.
+			this.release(record);
+			this.removeRecordQuietly(record.id);
+			this.sendLog(
+				`Файл отправлен в папку ${path.basename(path.dirname(record.destination))}`,
+				'pass',
+				record.fileName,
+				record.id,
+			);
+			return;
+		}
+		if (before.size !== after.size || before.mtimeMs !== after.mtimeMs) {
+			// The same file changed while being copied. Remove only the output
+			// this operation created and leave the source for a fresh event.
+			try {
+				await this.unlinkQuietly(record.destination);
+			} catch (error) {
+				console.error('Не удалось удалить неполный файл назначения:', error);
+			}
+			this.release(record);
+			this.removeRecordQuietly(record.id);
+			this.sendLog(
+				`Ошибка отправки: ${new Error(
+					'Файл изменился при копировании. Исходный файл сохранён.',
+				)}. Исходный файл сохранён.`,
+				'error',
+				record.fileName,
+				record.id,
+			);
+			return;
+		}
+		await this.completeDelivery(record, afterIdentity, {
+			size: after.size,
+			mtimeMs: after.mtimeMs,
+		});
+	}
+
+	private async deliverClaimed(record: PendingTransferJob): Promise<void> {
+		const claimed = record.claimedPath!;
+		while (this.running) {
+			let before: fs.Stats;
+			try {
+				// Legacy jobs can be claimed while the producer still holds the
+				// file open across a SortTool restart. Probe the claimed path too.
+				before = await this.waitForReadiness(claimed, record.identity);
+			} catch (error) {
+				if (!this.running) return;
+				if (
+					isMissingError(error) ||
+					errorCode(error) === 'EREPLACED' ||
+					errorCode(error) === 'ENOTFILE'
+				) {
+					this.release(record);
+					this.removeRecordQuietly(record.id);
+					return;
+				}
+				if (isTransientFsError(error)) {
+					await this.wait();
+					continue;
+				}
+				await this.failClaimed(record, error);
+				return;
+			}
+			if (fs.existsSync(record.destination)) {
+				await this.wait();
+				continue;
+			}
+			const critical = fs.promises.copyFile(
+				claimed,
+				record.destination,
+				fs.constants.COPYFILE_EXCL,
+			);
+			this.activeCopies.add(critical);
+			try {
+				await critical;
+			} catch (error) {
+				if (!this.running) return;
+				if (fs.existsSync(record.destination) || errorCode(error) === 'EEXIST') {
+					await this.wait();
+					continue;
+				}
+				if (isTransientFsError(error)) {
+					await this.wait();
+					continue;
+				}
+				await this.failClaimed(record, error);
+				return;
+			} finally {
+				this.activeCopies.delete(critical);
+			}
+			let after: fs.Stats;
+			try {
+				after = await fs.promises.stat(claimed);
+			} catch {
+				// The exclusive copy already succeeded. A transient post-copy
+				// stat failure must not unlink the delivered output or restore
+				// and copy the source again. Cleanup re-verifies the pre-copy
+				// fingerprint before deleting the claimed file.
+				await this.completeDelivery(
+					record,
+					record.identity || identityOfStat(before),
+					{ size: before.size, mtimeMs: before.mtimeMs },
+				);
+				return;
+			}
+			if (before.size !== after.size || before.mtimeMs !== after.mtimeMs) {
+				try {
+					await this.unlinkQuietly(record.destination);
+				} catch (error) {
+					console.error('Не удалось удалить неполный файл назначения:', error);
+				}
+				await this.failClaimed(
+					record,
+					new Error('Файл изменился при копировании. Исходный файл сохранён.'),
+				);
+				return;
+			}
+			await this.completeDelivery(record, identityOfStat(after), {
+				size: after.size,
+				mtimeMs: after.mtimeMs,
+			});
+			return;
+		}
+	}
+
+	private async switchToStaged(record: PendingTransferJob): Promise<void> {
+		if (!record.claimedPath) {
+			record.claimedPath = path.join(
+				path.dirname(record.originalPath),
+				`.sorttool-${record.id}.pending`,
+			);
+		}
+		record.phase = 'stage';
+		this.updateRecordQuietly(record);
+		await this.stage(record);
+		if (phaseOf(record) === 'waiting' && this.running) await this.deliverClaimed(record);
+	}
+
+	private async completeDelivery(
+		record: PendingTransferJob,
+		identity: string | undefined,
+		snapshot?: { size: number; mtimeMs: number },
+	): Promise<void> {
+		record.phase = 'delete';
+		if (identity) record.identity = identity;
+		if (snapshot) {
+			record.sourceSize = snapshot.size;
+			record.sourceMtimeMs = snapshot.mtimeMs;
+		}
+		this.remember(record);
+		const persisted = this.persistRecord(record);
+		this.release(record);
+		this.sendLog(
+			`Файл отправлен в папку ${path.basename(path.dirname(record.destination))}`,
+			'pass',
+			record.fileName,
+			record.id,
+		);
+		if (!persisted) {
+			if (this.running) this.scheduleCleanup(record);
+			return;
+		}
+		if (await this.tryDeleteOnce(record)) return;
+		if (this.running) this.scheduleCleanup(record);
+	}
+
+	private async tryDeleteOnce(record: PendingTransferJob): Promise<boolean> {
+		const target = record.claimedPath || record.originalPath;
+		let stat: fs.Stats;
+		try {
+			stat = await fs.promises.lstat(target);
+		} catch (error) {
+			if (isMissingError(error)) {
+				this.removeRecordQuietly(record.id);
+				return true;
+			}
+			return false;
+		}
+		if (record.identity && identityOfStat(stat) !== record.identity) {
+			// A replacement/new arrival now owns this path. Never delete it.
+			this.removeRecordQuietly(record.id);
+			return true;
+		}
+		if (
+			record.sourceSize !== undefined &&
+			(stat.size !== record.sourceSize ||
+				(record.sourceMtimeMs !== undefined && stat.mtimeMs !== record.sourceMtimeMs))
+		) {
+			// The same inode was rewritten in place after delivery. Leave the
+			// new contents for a fresh transfer instead of deleting them.
+			this.removeRecordQuietly(record.id);
+			return true;
+		}
+		try {
+			await fs.promises.unlink(target);
+			this.removeRecordQuietly(record.id);
+			return true;
+		} catch (error) {
+			if (isMissingError(error)) {
+				this.removeRecordQuietly(record.id);
+				return true;
+			}
+			return false;
+		}
+	}
+
+	private async abandonDirect(record: PendingTransferJob, error: unknown): Promise<void> {
+		this.release(record);
+		this.removeRecordQuietly(record.id);
+		this.sendLog(
+			`Ошибка отправки: ${error}. Исходный файл сохранён.`,
+			'error',
+			record.fileName,
+			record.id,
+		);
+	}
+
+	private async failClaimed(record: PendingTransferJob, error: unknown): Promise<void> {
+		const claimed = record.claimedPath!;
+		let recovery = '';
+		let restored = false;
+		try {
+			await fs.promises.copyFile(
+				claimed,
+				record.originalPath,
+				fs.constants.COPYFILE_EXCL,
+			);
+			await this.unlinkQuietly(claimed);
+			restored = true;
+		} catch {
+			if (fs.existsSync(claimed)) recovery = ` Файл для восстановления: ${claimed}`;
+		}
+		if (restored) this.removeRecordQuietly(record.id);
+		else if (!fs.existsSync(claimed)) this.removeRecordQuietly(record.id);
+		this.release(record);
+		this.sendLog(
+			`Ошибка отправки: ${error}. Исходный файл сохранён.${recovery}`,
+			'error',
+			record.fileName,
+			record.id,
+		);
+	}
+
+	private statusOf(file: string): FileStatus {
+		try {
+			return fs.lstatSync(file).isFile() ? 'file' : 'other';
+		} catch (error) {
+			return isMissingError(error) ? 'missing' : 'unavailable';
+		}
+	}
+
+	private createProbeToken(): ProbeToken {
+		let rejectCancelled!: (error: Error) => void;
+		const promise = new Promise<void>((_resolve, reject) => {
+			rejectCancelled = reject;
+		});
+		promise.catch(() => {});
+		const listeners = new Set<() => void>();
+		const token: ProbeToken = {
+			cancelled: false,
+			promise,
+			onCancel(listener) {
+				if (token.cancelled) {
+					listener();
+					return () => {};
+				}
+				listeners.add(listener);
+				return () => listeners.delete(listener);
+			},
+			cancel() {
+				if (token.cancelled) return;
+				token.cancelled = true;
+				for (const listener of Array.from(listeners)) listener();
+				listeners.clear();
+				rejectCancelled(new ReadinessCancelledError('Проверка отменена'));
+			},
+		};
+		return token;
+	}
+
+	private async runProbe(file: string): Promise<void> {
+		if (!this.readinessProbe) return;
+		const token = this.createProbeToken();
+		this.probeTokens.add(token);
+		try {
+			await Promise.race([this.readinessProbe(file, token), token.promise]);
+		} finally {
+			this.probeTokens.delete(token);
+		}
+	}
+
+	private async waitForReadiness(
+		file: string,
+		expectedIdentity?: string,
+	): Promise<fs.Stats> {
+		let previous: { size: number; mtimeMs: number; at: number } | undefined;
+		while (this.running) {
+			const stat = await fs.promises.lstat(file);
+			if (!stat.isFile())
+				throw Object.assign(new Error('Исходный файл был заменён'), {
+					code: 'ENOTFILE',
+				});
+			const identity = identityOfStat(stat);
+			if (expectedIdentity && identity !== expectedIdentity)
+				throw Object.assign(new Error('Исходный файл был заменён'), {
+					code: 'EREPLACED',
+				});
+			const changed =
+				!previous ||
+				previous.size !== stat.size ||
+				previous.mtimeMs !== stat.mtimeMs;
+			if (changed) {
+				previous = { size: stat.size, mtimeMs: stat.mtimeMs, at: Date.now() };
+				if (this.readinessStabilityMs > 0) {
+					await this.wait();
+					continue;
+				}
+			} else if (Date.now() - previous!.at < this.readinessStabilityMs) {
+				await this.wait();
+				continue;
+			}
+			if (this.readinessProbe) {
+				await this.runProbe(file);
+				if (!this.running)
+					throw new ReadinessCancelledError('Проверка отменена');
+				const verified = await fs.promises.lstat(file);
+				if (!verified.isFile())
+					throw Object.assign(new Error('Исходный файл был заменён'), {
+						code: 'ENOTFILE',
+					});
+				if (
+					expectedIdentity &&
+					identityOfStat(verified) !== expectedIdentity
+				)
+					throw Object.assign(new Error('Исходный файл был заменён'), {
+						code: 'EREPLACED',
+					});
+				if (
+					verified.size !== stat.size ||
+					verified.mtimeMs !== stat.mtimeMs
+				) {
+					previous = {
+						size: verified.size,
+						mtimeMs: verified.mtimeMs,
+						at: Date.now(),
+					};
+					await this.wait();
+					continue;
+				}
+				return verified;
+			}
+			return stat;
+		}
+		throw new ReadinessCancelledError('Проверка отменена');
+	}
+
 	private wait(): Promise<void> {
+		if (!this.running) return Promise.resolve();
 		return new Promise<void>((resolve) => {
 			const state: { timer?: NodeJS.Timeout } = {};
 			let finished = false;
@@ -371,84 +1141,49 @@ export class TransferQueue {
 			};
 			state.timer = setTimeout(wake, this.pollInterval);
 			this.waiters.add(wake);
+			// Stop may have flipped running between the check above and waiter
+			// registration. Rechecking here prevents a missed wake-up.
+			if (!this.running) wake();
 		});
-	}
-
-	private async copyAndFinalize(record: PendingTransferJob): Promise<void> {
-		const before = await fs.promises.lstat(record.claimedPath);
-		if (!before.isFile()) throw new Error('Исходный файл был заменён');
-		let copied = false;
-		try {
-			await fs.promises.copyFile(
-				record.claimedPath,
-				record.destination,
-				fs.constants.COPYFILE_EXCL,
-			);
-			copied = true;
-			const after = await fs.promises.stat(record.claimedPath);
-			if (before.size !== after.size || before.mtimeMs !== after.mtimeMs) {
-				throw new Error('Файл изменился при копировании. Исходный файл сохранён.');
-			}
-		} catch (error) {
-			// Only remove a destination this operation successfully created.
-			// A failed exclusive copy may have been blocked by another process's
-			// output at the same path, which must never be deleted here.
-			if (copied) await this.unlinkQuietly(record.destination);
-			throw error;
-		}
-		try {
-			await fs.promises.unlink(record.claimedPath);
-		} catch (error) {
-			console.error('Не удалось удалить временный файл передачи:', error);
-		}
-		try {
-			this.removeRecord(record.id);
-		} catch (error) {
-			console.error('Не удалось очистить запись очереди передачи:', error);
-		}
-		this.sendLog(
-			`Файл отправлен в папку ${path.basename(path.dirname(record.destination))}`,
-			'pass',
-			record.fileName,
-			record.id,
-		);
-	}
-
-	private async fail(record: PendingTransferJob, error: unknown): Promise<void> {
-		let recovery = '';
-		let restored = false;
-		try {
-			await fs.promises.copyFile(
-				record.claimedPath,
-				record.originalPath,
-				fs.constants.COPYFILE_EXCL,
-			);
-			await this.unlinkQuietly(record.claimedPath);
-			restored = true;
-		} catch {
-			if (fs.existsSync(record.claimedPath))
-				recovery = ` Файл для восстановления: ${record.claimedPath}`;
-		}
-		if (restored) this.removeRecordQuietly(record.id);
-		else if (!fs.existsSync(record.claimedPath)) this.removeRecordQuietly(record.id);
-		this.sendLog(
-			`Ошибка отправки: ${error}. Исходный файл сохранён.${recovery}`,
-			'error',
-			record.fileName,
-			record.id,
-		);
 	}
 
 	private addRecord(record: PendingTransferJob): void {
 		const jobs = readPendingJobs();
 		jobs[record.id] = record;
 		writePendingJobs(jobs);
+		this.remember(record);
+	}
+
+	private persistRecord(record: PendingTransferJob): boolean {
+		try {
+			const jobs = readPendingJobs();
+			jobs[record.id] = record;
+			writePendingJobs(jobs);
+			this.remember(record);
+			return true;
+		} catch (error) {
+			console.error('Не удалось обновить очередь передачи:', error);
+			return false;
+		}
+	}
+
+	private updateRecordQuietly(record: PendingTransferJob): void {
+		try {
+			const jobs = readPendingJobs();
+			if (!jobs[record.id]) return;
+			jobs[record.id] = record;
+			writePendingJobs(jobs);
+			this.remember(record);
+		} catch (error) {
+			console.error('Не удалось обновить очередь передачи:', error);
+		}
 	}
 
 	private removeRecord(id: string): void {
 		const jobs = readPendingJobs();
 		delete jobs[id];
 		writePendingJobs(jobs);
+		this.knownSources.delete(id);
 	}
 
 	private removeRecordQuietly(id: string): void {
@@ -467,7 +1202,7 @@ export class TransferQueue {
 		try {
 			await fs.promises.unlink(file);
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+			if (!isMissingError(error)) throw error;
 		}
 	}
 }

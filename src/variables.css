@@ -6,7 +6,7 @@
     --active: #0096d6;
     --hover-menu-button: #BBEDFF;
     --hover-page: #cccccc;
-    --columns-logs: 25% 15% 60%;
+    --columns-logs: minmax(0, 25fr) minmax(0, 15fr) minmax(0, 60fr);
     --inline-size-full: 100%;
     --font-size-big: 18px;
     --font-size-medium: 16px;
@@ -26,6 +26,6 @@
 
 @media screen and (max-width: 768px) {
 	:root {
-        --columns-logs: 15% 15% 70%;
+        --columns-logs: minmax(0, 15fr) minmax(0, 15fr) minmax(0, 70fr);
     }
 }

@@ -1,0 +1,160 @@
+import { execFile } from 'child_process';
+
+export interface ReadinessCancellation {
+	readonly cancelled: boolean;
+	onCancel(listener: () => void): () => void;
+}
+
+export type ReadinessProbe = (
+	file: string,
+	cancellation: ReadinessCancellation,
+) => Promise<void>;
+
+export class ReadinessUnavailableError extends Error {
+	readonly code = 'EREADINESS';
+}
+
+export class ReadinessCancelledError extends Error {
+	readonly code = 'ECANCELLED';
+}
+
+export class ReadinessTimeoutError extends Error {
+	readonly code = 'ETIMEDOUT';
+}
+
+const EXIT_READY = 0;
+const EXIT_LOCKED = 20;
+const EXIT_UNAVAILABLE = 30;
+
+// Exit codes are intentionally explicit so a localized PowerShell message is
+// never used to decide whether a file is merely locked or the probe is broken.
+const POWERSHELL_SCRIPT = [
+	"$ErrorActionPreference = 'Stop'",
+	"$path = [System.Environment]::GetEnvironmentVariable('SORTTOOL_READY_PATH')",
+	'if (-not $path) { exit ' + EXIT_UNAVAILABLE + ' }',
+	'try {',
+	'  $stream = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)',
+	'  $stream.Dispose()',
+	'  exit ' + EXIT_READY,
+	'} catch {',
+	'  $exception = $_.Exception',
+	'  while ($exception.InnerException -ne $null) { $exception = $exception.InnerException }',
+	'  $hr = [System.Runtime.InteropServices.Marshal]::GetHRForException($exception)',
+	'  $win32 = $hr -band 0xFFFF',
+	'  if ($win32 -eq 32 -or $win32 -eq 33) { exit ' + EXIT_LOCKED + ' }',
+	'  exit ' + EXIT_UNAVAILABLE,
+	'}',
+].join('\n');
+
+export interface WindowsReadinessOptions {
+	concurrency?: number;
+	timeoutMs?: number;
+}
+
+export function createWindowsReadinessProbe(
+	options: WindowsReadinessOptions = {},
+): ReadinessProbe {
+	const concurrency = Math.max(1, options.concurrency || 2);
+	const timeoutMs = options.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : 15000;
+	let active = 0;
+	const waiting: Array<() => void> = [];
+
+	const acquire = () =>
+		new Promise<void>((resolve) => {
+			if (active < concurrency) {
+				active++;
+				resolve();
+				return;
+			}
+			waiting.push(() => {
+				active++;
+				resolve();
+			});
+		});
+
+	const release = () => {
+		active = Math.max(0, active - 1);
+		const next = waiting.shift();
+		if (next) next();
+	};
+
+	return async (file, cancellation) => {
+		await acquire();
+		try {
+			if (cancellation.cancelled) throw new ReadinessCancelledError('Проверка отменена');
+			await new Promise<void>((resolve, reject) => {
+				let settled = false;
+				let offCancel = () => {};
+				const finish = (error?: Error) => {
+					if (settled) return;
+					settled = true;
+					offCancel();
+					if (error) reject(error);
+					else resolve();
+				};
+				const child = execFile(
+					'powershell.exe',
+					[
+						'-NoLogo',
+						'-NoProfile',
+						'-NonInteractive',
+						'-Command',
+						POWERSHELL_SCRIPT,
+					],
+					{
+						env: { ...process.env, SORTTOOL_READY_PATH: file },
+						timeout: timeoutMs,
+						windowsHide: true,
+					},
+					(error, _stdout, stderr) => {
+						if (!error) {
+							finish();
+							return;
+						}
+						const detail = String(stderr || error.message || '').trim();
+						if (cancellation.cancelled) {
+							finish(new ReadinessCancelledError('Проверка отменена'));
+							return;
+						}
+						if (error.killed) {
+							finish(
+								new ReadinessTimeoutError(
+									`Проверка готовности файла не завершилась за ${timeoutMs} мс: ${detail}`,
+								),
+							);
+							return;
+						}
+						const code = Number(error.code);
+						if (code === EXIT_LOCKED) {
+							finish(
+								Object.assign(
+									new Error(
+										`Файл ещё записывается или заблокирован: ${detail || error.message}`,
+									),
+									{ code: 'EBUSY' },
+								),
+							);
+							return;
+						}
+						finish(
+							new ReadinessUnavailableError(
+								`Не удалось проверить готовность файла через PowerShell: ${detail || error.message}`,
+							),
+						);
+					},
+				);
+				offCancel = cancellation.onCancel(() => {
+					child.kill();
+					finish(new ReadinessCancelledError('Проверка отменена'));
+				});
+			});
+		} finally {
+			release();
+		}
+	};
+}
+
+export function createDefaultReadinessProbe(): ReadinessProbe | undefined {
+	if (process.platform !== 'win32') return undefined;
+	return createWindowsReadinessProbe();
+}

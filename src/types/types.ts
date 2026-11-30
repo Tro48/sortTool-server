@@ -26,11 +26,17 @@ export interface UseLogs {
 	fetchVersion: number;
 }
 
+export type PendingTransferPhase = 'copy' | 'stage' | 'waiting' | 'delete';
+
 export interface PendingTransferJob {
 	id: string;
 	fileName: string;
 	originalPath: string;
-	claimedPath: string;
+	claimedPath?: string;
 	destination: string;
 	createdAt: string;
+	phase?: PendingTransferPhase;
+	identity?: string;
+	sourceSize?: number;
+	sourceMtimeMs?: number;
 }

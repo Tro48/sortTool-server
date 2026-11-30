@@ -3,6 +3,7 @@ import type { ILogItem, UseLogs } from '@/types/types';
 import { defineStore } from 'pinia';
 
 const logKey = (log: ILogItem) => log.id || log.fileName;
+const LOG_HISTORY_TIMEOUT_MS = 10000;
 
 export const useLogs = defineStore('logs', {
 	state: (): UseLogs => ({
@@ -16,13 +17,20 @@ export const useLogs = defineStore('logs', {
 		fetchVersion: 0,
 	}),
 	actions: {
-		async fetchGetAllLogs() {
+		async fetchGetAllLogs(background = false) {
 			const version = ++this.fetchVersion;
 			const initialLogs = new Map(this.logsList);
-			this.isLoading = true;
+			if (!background) this.isLoading = true;
 			this.error = '';
+			const controller = new AbortController();
+			const timeout = window.setTimeout(
+				() => controller.abort(),
+				LOG_HISTORY_TIMEOUT_MS,
+			);
 			try {
-				const history = await requestJson<Record<string, ILogItem>>('/api/logs');
+				const history = await requestJson<Record<string, ILogItem>>('/api/logs', {
+					signal: controller.signal,
+				});
 				if (version !== this.fetchVersion) return;
 				const logs = new Map(
 					Object.values(history).map((log) => [logKey(log), log] as const),
@@ -42,6 +50,7 @@ export const useLogs = defineStore('logs', {
 			} catch (error) {
 				if (version === this.fetchVersion) this.error = getErrorMessage(error);
 			} finally {
+				window.clearTimeout(timeout);
 				if (version === this.fetchVersion) this.isLoading = false;
 			}
 		},

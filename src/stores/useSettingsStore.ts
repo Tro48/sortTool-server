@@ -1,6 +1,7 @@
 import { BASE_URL, getErrorMessage, jsonOptions, request, requestJson, requireOk } from '@/api';
 import type { ILogItem, SettingsFileData } from '@/types/types';
 import { defineStore } from 'pinia';
+import { markRaw } from 'vue';
 import { io } from 'socket.io-client';
 export { BASE_URL } from '@/api';
 
@@ -278,10 +279,19 @@ export const useSettings = defineStore('settingsStore', {
 
 export const useSocket = defineStore('socket', {
 	state: () => ({
-		socket: io(BASE_URL, { autoConnect: true }),
+		// Socket.IO keeps private maps and object identity internally. Wrapping
+		// the transport in Vue's deep reactive proxy can break listeners after a
+		// reconnect, so keep the actual transport raw.
+		socket: markRaw(io(BASE_URL, { autoConnect: true })),
 		scriptState: '',
 	}),
 	actions: {
+		onConnect(listener: () => void) {
+			this.socket.on('connect', listener);
+			return () => {
+				this.socket.off('connect', listener);
+			};
+		},
 		onLog(listener: (log: ILogItem) => void) {
 			this.socket.on('log', listener);
 			return () => {

@@ -253,8 +253,13 @@ describe('log clearing', () => {
 		vi.stubGlobal('fetch', fetchMock);
 		const wrapper = mount(LogsBlock, { global: globalOptions });
 		await flushPromises();
-		expect(wrapper.get('.clear-logs-button').text()).toBe('Очистить логи');
-		await wrapper.get('.clear-logs-button').trigger('click');
+		const clearButton = wrapper.get('.clear-logs-button');
+		expect(clearButton.attributes('aria-label')).toBe('Очистить логи');
+		expect(clearButton.attributes('title')).toBe('Очистить логи');
+		expect(clearButton.text()).toBe('');
+		expect(clearButton.element.closest('.message-header')).not.toBeNull();
+		expect(wrapper.find('.logs-toolbar').exists()).toBe(false);
+		await clearButton.trigger('click');
 		expect(wrapper.get('dialog').text()).toContain('Очистить');
 		expect(
 			fetchMock.mock.calls.filter(([, options]) => options?.method === 'DELETE'),
