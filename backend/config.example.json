@@ -1,0 +1,7 @@
+{
+  "PORT": 5050,
+  "HOST": "0.0.0.0",
+  "API_URL": "http://localhost",
+  "ALLOWED_HOSTS": [],
+  "ALLOWED_ORIGINS": []
+}

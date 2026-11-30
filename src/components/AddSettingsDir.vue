@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { useSettings } from '@/stores/useSettingsStore';
-import { ref, watchEffect } from 'vue';
+import { storeToRefs } from 'pinia';
+import { computed, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import ButtonUi from './ButtonUi.vue';
 import Input from './Input.vue';
@@ -9,48 +10,22 @@ import WorkingWithFiles from './WorkingWithFiles.vue';
 
 const settings = useSettings();
 const router = useRouter();
-
-const inputDataRootFolderDir = ref('');
-const inputDataListenFolderDir = ref('');
-const validateState = ref(true);
-const pathLastChar = /.*[/\\]$/;
-const pattern = /^([a-zA-Z]:[/\\]|[/\\])/;
-
-const validate = (value: string) => {
-	return pattern.test(value) && pathLastChar.test(value);
-};
-
-const handlerInputRootFolder = (value: string) => {
-	inputDataRootFolderDir.value = value;
-};
-
-const handlerInputListenFolder = (value: string) => {
-	inputDataListenFolderDir.value = value;
-};
-
-watchEffect(() => {
-	if (!inputDataRootFolderDir.value && !inputDataListenFolderDir.value) {
-		validateState.value = true;
-		return;
-	}
-	validateState.value = !(
-		validate(inputDataRootFolderDir.value) === validate(inputDataListenFolderDir.value)
-	);
-});
+const { error, pendingFoldersDir } = storeToRefs(settings);
+const inputDataRootFolderDir = ref(settings.foldersDir);
+const inputDataListenFolderDir = ref(settings.listenDir);
+const absolutePath = /^([a-zA-Z]:[/\\]|[/\\])/;
+const validate = (value: string) => absolutePath.test(value) && !value.includes('\0');
+const validateState = computed(
+	() => !validate(inputDataRootFolderDir.value) || !validate(inputDataListenFolderDir.value),
+);
 
 const handler = async () => {
-	if (validateState.value) return;
-	const data = {
+	if (validateState.value || pendingFoldersDir.value) return;
+	const saved = await settings.fetchAddFoldersDir({
 		foldersDir: inputDataRootFolderDir.value,
 		listenDir: inputDataListenFolderDir.value,
-	};
-	try {
-		await settings.fetchAddFoldersDir(data);
-
-		router.push({ name: 'Home' });
-	} catch (error) {
-		console.error(error);
-	}
+	});
+	if (saved) await router.push({ name: 'Home' });
 };
 </script>
 <template>
@@ -64,30 +39,34 @@ const handler = async () => {
 			<WorkingWithFiles :customClass="'download-settings'">
 				<h3 class="download-settings-title">Загрузить настройки:</h3>
 			</WorkingWithFiles>
-			<form @submit.prevent @submit="handler" class="input-block">
+			<p v-if="error" role="alert">{{ error }}</p>
+			<form @submit.prevent="handler" class="input-block">
 				<div class="input-group">
 					<label for="folderListen">Папка отслеживания новых файлов:</label>
 					<Input
 						v-model="inputDataListenFolderDir"
-						@input="handlerInputListenFolder"
 						type="text"
 						id="folderListen"
 						placeholder="Введите адрес папки"
 						:regex="validate"
+						errorMessage="Укажите абсолютный путь к папке"
 					/>
 				</div>
 				<div class="input-group">
 					<label for="folderRoot">Папка назначения:</label>
 					<Input
 						v-model="inputDataRootFolderDir"
-						@input="handlerInputRootFolder"
 						type="text"
 						id="folderRoot"
 						placeholder="Введите адрес папки"
 						:regex="validate"
+						errorMessage="Укажите абсолютный путь к папке"
 					/>
 				</div>
-				<ButtonUi :disabled="validateState" customClass="button" type="submit"
+				<ButtonUi
+					:disabled="validateState || pendingFoldersDir"
+					customClass="button"
+					type="submit"
 					>Сохранить</ButtonUi
 				>
 			</form>

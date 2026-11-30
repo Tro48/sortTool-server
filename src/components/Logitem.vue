@@ -1,4 +1,5 @@
 <script setup lang="ts">
+defineOptions({ name: 'LogItem' });
 const props = defineProps<{
 	name: string;
 	state: 'pending' | 'pass' | 'error';

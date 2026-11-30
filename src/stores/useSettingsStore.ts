@@ -1,7 +1,8 @@
+import { BASE_URL, getErrorMessage, jsonOptions, request, requestJson, requireOk } from '@/api';
 import type { ILogItem, SettingsFileData } from '@/types/types';
 import { defineStore } from 'pinia';
 import { io } from 'socket.io-client';
-export const BASE_URL = import.meta.env.VITE_API_URL ? `${import.meta.env.VITE_API_URL}:${import.meta.env.VITE_PORT}`: ''
+export { BASE_URL } from '@/api';
 
 interface ISettingsState {
 	ignoredChars: { id: string; value: string }[];
@@ -16,8 +17,9 @@ interface ISettingsState {
 	isDownloadSettings: boolean;
 	foldersDir: string;
 	listenDir: string;
-	isStartScript: boolean;
 	isSettingsDirState: boolean;
+	pendingFoldersDir: boolean;
+	error: string;
 }
 
 export const useSettings = defineStore('settingsStore', {
@@ -34,17 +36,19 @@ export const useSettings = defineStore('settingsStore', {
 		isDownloadSettings: false,
 		foldersDir: '',
 		listenDir: '',
-		isStartScript: false,
 		isSettingsDirState: false,
+		pendingFoldersDir: false,
+		error: '',
 	}),
 	actions: {
 		async fetchIgnoredChars() {
 			this.pendingChars = true;
 			try {
-				const response = await fetch(BASE_URL + '/api/ignoredChars');
-				this.ignoredChars = await response.json();
+				this.ignoredChars = await requestJson('/api/ignoredChars');
+				return true;
 			} catch (error) {
-				console.error('chars fetch error', error);
+				this.error = getErrorMessage(error);
+				return false;
 			} finally {
 				this.pendingChars = false;
 			}
@@ -52,43 +56,46 @@ export const useSettings = defineStore('settingsStore', {
 		async fetchSeparators() {
 			this.pendingSep = true;
 			try {
-				const response = await fetch(BASE_URL + '/api/separators');
-				const data = await response.json();
-				this.separators = [{ id: data, value: data }];
+				const separator = await requestJson<string>('/api/separators');
+				this.separators = separator ? [{ id: separator, value: separator }] : [];
+				return true;
 			} catch (error) {
-				console.error('Ошибка:', error);
+				this.error = getErrorMessage(error);
+				return false;
 			} finally {
 				this.pendingSep = false;
 			}
 		},
-		async fetchSetSeparator(sepData: string) {
+		async fetchSetSeparator(value: string) {
 			this.pendingSep = true;
+			this.error = '';
 			try {
-				const response = await fetch(BASE_URL + '/api/separators/set/', {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ value: sepData }),
-				});
-				const data = await response.json();
-				this.separators = [{ id: data, value: data }];
+				const separator = await requestJson<string>(
+					'/api/separators/set/',
+					jsonOptions('POST', { value }),
+				);
+				this.separators = separator ? [{ id: separator, value: separator }] : [];
+				return true;
 			} catch (error) {
-				console.error('Ошибка:', error);
+				this.error = getErrorMessage(error);
+				return false;
 			} finally {
 				this.pendingSep = false;
 			}
 		},
-		async fetchSetIgnoredChars(ignoredCharData: string) {
+		async fetchSetIgnoredChars(value: string) {
 			this.pendingChars = true;
+			this.error = '';
 			try {
-				const response = await fetch(BASE_URL + '/api/ignoredChars/set/', {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ value: ignoredCharData }),
-				});
-				const data = await response.json();
-				this.ignoredChars.push(data);
+				const character = await requestJson<{ id: string; value: string }>(
+					'/api/ignoredChars/set/',
+					jsonOptions('POST', { value }),
+				);
+				this.ignoredChars.push(character);
+				return true;
 			} catch (error) {
-				console.error('Ошибка:', error);
+				this.error = getErrorMessage(error);
+				return false;
 			} finally {
 				this.pendingChars = false;
 			}
@@ -96,13 +103,12 @@ export const useSettings = defineStore('settingsStore', {
 		async fetchAllTagsDir() {
 			this.pendingTagsDir = true;
 			try {
-				const response = await fetch(BASE_URL + '/api/tagsDir');
-				const data = await response.json();
-				this.tagsDir = new Map(
-					Object.entries(data).map(([key, value]) => [key, value as string]),
-				);
+				const tags = await requestJson<Record<string, string>>('/api/tagsDir');
+				this.tagsDir = new Map(Object.entries(tags));
+				return true;
 			} catch (error) {
-				console.error('Ошибка:', error);
+				this.error = getErrorMessage(error);
+				return false;
 			} finally {
 				this.pendingTagsDir = false;
 			}
@@ -110,184 +116,161 @@ export const useSettings = defineStore('settingsStore', {
 		async fetchAllFolders() {
 			this.pendingFolders = true;
 			try {
-				const response = await fetch(BASE_URL + '/api/folders');
-				if (response.ok) {
-					this.folders = await response.json();
-				} else {
-					this.folders = [];
-				}
+				this.folders = await requestJson('/api/folders');
+				return true;
 			} catch (error) {
-				console.error('Ошибка:', error);
+				this.error = getErrorMessage(error);
+				return false;
 			} finally {
 				this.pendingFolders = false;
 			}
 		},
 		async fetchSetTagsDir(tagsDirData: Map<string, string>) {
 			this.pendingTagsDir = true;
+			this.error = '';
 			try {
-				const response = await fetch(BASE_URL + '/api/tagsDir/set/', {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify(Object.fromEntries(tagsDirData)),
-				});
-				const data: { [key: string]: string } = await response.json(); // ожидается объект { key: value }
-				// если сервер вернул объект, итерируем пары и устанавливаем в Map
-				if (data && typeof data === 'object') {
-					if (data.error) {
-						return;
-					}
-					Object.entries(data).forEach(([key, value]) => {
-						this.tagsDir.set(key, value);
-					});
-				}
+				const tags = await requestJson<Record<string, string>>(
+					'/api/tagsDir/set/',
+					jsonOptions('POST', Object.fromEntries(tagsDirData)),
+				);
+				for (const [tag, folder] of Object.entries(tags)) this.tagsDir.set(tag, folder);
+				return true;
 			} catch (error) {
-				console.error('Ошибка:', error);
+				this.error = getErrorMessage(error);
+				return false;
 			} finally {
 				this.pendingTagsDir = false;
 			}
 		},
 		async removeTagItem(id: string) {
 			this.pendingTagsDir = true;
+			this.error = '';
 			try {
-				const response = await fetch(BASE_URL + '/api/tagsDir/delete/', {
-					method: 'DELETE',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ id }),
-				});
-				if (response.ok) {
-					this.fetchAllTagsDir();
-				}
+				await request('/api/tagsDir/delete/', jsonOptions('DELETE', { id }));
+				this.tagsDir.delete(id);
+				await this.fetchAllTagsDir();
+				return true;
 			} catch (error) {
-				console.error('Ошибка:', error);
+				this.error = getErrorMessage(error);
+				return false;
 			} finally {
 				this.pendingTagsDir = false;
 			}
 		},
 		async removeIgnoredItem(id: string) {
 			this.pendingChars = true;
+			this.error = '';
 			try {
-				const response = await fetch(BASE_URL + '/api/ignoredChars/delete/', {
-					method: 'DELETE',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ id }),
-				});
-				if (response.ok) {
-					this.fetchIgnoredChars();
-				}
+				await request('/api/ignoredChars/delete/', jsonOptions('DELETE', { id }));
+				this.ignoredChars = this.ignoredChars.filter((item) => item.id !== id);
+				await this.fetchIgnoredChars();
+				return true;
 			} catch (error) {
-				console.error('Ошибка:', error);
+				this.error = getErrorMessage(error);
+				return false;
 			} finally {
 				this.pendingChars = false;
 			}
 		},
 		async removeSeparatorItem(id: string) {
 			this.pendingSep = true;
+			this.error = '';
 			try {
-				const response = await fetch(BASE_URL + '/api/separators/delete/', {
-					method: 'DELETE',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ id }),
-				});
-				if (response.ok) {
-					this.fetchSeparators();
-				}
+				await request('/api/separators/delete/', jsonOptions('DELETE', { id }));
+				this.separators = [];
+				await this.fetchSeparators();
+				return true;
 			} catch (error) {
-				console.error('Ошибка:', error);
+				this.error = getErrorMessage(error);
+				return false;
 			} finally {
 				this.pendingSep = false;
 			}
 		},
 		async fetchUploadSettings(data: SettingsFileData) {
 			this.isUploadSettings = true;
+			this.error = '';
 			try {
-				const response = await fetch(BASE_URL + '/api/settings/upload', {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify(data),
-				});
-				if (response.ok) {
-					const {
-						foldersDir,
-						ignoredChars,
-						separators,
-						tagsDir,
-						listenDir,
-					}: SettingsFileData = await response.json();
-					if (!foldersDir && !listenDir) {
-						this.isSettingsDirState = false;
-					}
-					this.isSettingsDirState = true;
-					this.foldersDir = foldersDir;
-					this.ignoredChars = ignoredChars;
-					this.separators = [{ id: separators, value: separators }];
-					this.tagsDir = new Map<string, string>();
-					Object.entries(tagsDir).forEach(([key, value]) => {
-						this.tagsDir.set(key, value);
-					});
-					this.listenDir = listenDir;
-				}
+				const settings = await requestJson<SettingsFileData>(
+					'/api/settings/upload',
+					jsonOptions('POST', data),
+				);
+				this.foldersDir = settings.foldersDir;
+				this.listenDir = settings.listenDir;
+				this.ignoredChars = settings.ignoredChars;
+				this.separators = settings.separators
+					? [{ id: settings.separators, value: settings.separators }]
+					: [];
+				this.tagsDir = new Map(Object.entries(settings.tagsDir));
+				this.isSettingsDirState = Boolean(settings.foldersDir && settings.listenDir);
+				this.folders = [];
+				return true;
 			} catch (error) {
-				console.error('Ошибка:', error);
+				this.error = getErrorMessage(error);
+				return false;
 			} finally {
 				this.isUploadSettings = false;
 			}
 		},
 		async fetchDownloadSettings() {
+			this.isDownloadSettings = true;
+			this.error = '';
 			try {
-				const response = await fetch(BASE_URL + '/api/settings/download', { method: 'GET' });
-				if (!response.ok) {
-					throw new Error('Ошибка загрузки файла');
+				const response = await request('/api/settings/download');
+				const url = window.URL.createObjectURL(await response.blob());
+				const anchor = document.createElement('a');
+				anchor.href = url;
+				anchor.download = 'settings.json';
+				document.body.appendChild(anchor);
+				try {
+					anchor.click();
+				} finally {
+					anchor.remove();
+					window.URL.revokeObjectURL(url);
 				}
-				const blob = await response.blob();
-				const url = window.URL.createObjectURL(blob);
-				const a = document.createElement('a');
-				a.href = url;
-				a.download = 'settings.json';
-				document.body.appendChild(a);
-				a.click();
-				a.remove();
-				window.URL.revokeObjectURL(url);
 			} catch (error) {
-				console.error('Ошибка:', error);
+				this.error = getErrorMessage(error);
+			} finally {
+				this.isDownloadSettings = false;
 			}
 		},
 		async fetchSettingsDirState() {
 			try {
-				const response = await fetch(BASE_URL + '/api/settings/status', { method: 'GET' });
-				if (response.ok) {
-					this.isSettingsDirState = true;
-				} else {
-					this.isSettingsDirState = false;
-				}
+				const response = await fetch(BASE_URL + '/api/settings/status');
+				if (response.status !== 400) await requireOk(response);
+				const status: {
+					state: boolean;
+					foldersDir: string;
+					listenDir: string;
+					error?: string;
+				} = await response.json();
+				this.foldersDir = status.foldersDir;
+				this.listenDir = status.listenDir;
+				this.isSettingsDirState = response.ok && status.state;
+				if (status.error) this.error = status.error;
+				return true;
 			} catch (error) {
-				console.error('Ошибка:', error);
+				this.isSettingsDirState = false;
+				this.error = getErrorMessage(error);
+				return false;
 			}
 		},
-		async fetchAddFoldersDir(foldersDirData: { foldersDir: string; listenDir: string }) {
+		async fetchAddFoldersDir(paths: { foldersDir: string; listenDir: string }) {
+			this.pendingFoldersDir = true;
+			this.error = '';
 			try {
-				const response = await fetch(BASE_URL + '/api/settings/setFoldersDir', {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify(foldersDirData),
-				});
-				if (response.ok) {
-					this.fetchSettingsDirState();
-				}
+				await request('/api/settings/setFoldersDir', jsonOptions('POST', paths));
+				return (await this.fetchSettingsDirState()) && this.isSettingsDirState;
 			} catch (error) {
-				console.error('Ошибка:', error);
+				this.error = getErrorMessage(error);
+				return false;
+			} finally {
+				this.pendingFoldersDir = false;
 			}
 		},
 	},
 	getters: {
-		getFolders: (state) => {
-			if (Array.isArray(state.folders)) {
-				return state.folders.map((item: string) => ({
-					label: item,
-					value: item,
-				}));
-			}
-			return [];
-		},
+		getFolders: (state) => state.folders.map((folder) => ({ label: folder, value: folder })),
 	},
 });
 
@@ -297,25 +280,43 @@ export const useSocket = defineStore('socket', {
 		scriptState: '',
 	}),
 	actions: {
-		onLog(cb: (log: ILogItem) => void) {
-			this.socket.on('log', (data) => {
-				cb(data);
-			});
+		onLog(listener: (log: ILogItem) => void) {
+			this.socket.on('log', listener);
+			return () => {
+				this.socket.off('log', listener);
+			};
 		},
-		onNewFolder(cb: () => void) {
-			this.socket.on('newFolderAadd', (_) => {
-				cb();
-			});
+		onLogsCleared(listener: () => void) {
+			this.socket.on('logsCleared', listener);
+			return () => {
+				this.socket.off('logsCleared', listener);
+			};
+		},
+		onNewFolder(listener: () => void) {
+			this.socket.on('newFolderAadd', listener);
+			return () => {
+				this.socket.off('newFolderAadd', listener);
+			};
+		},
+		onServerError(listener: (message: string) => void) {
+			const onError = (error: unknown) =>
+				listener(typeof error === 'string' ? error : getErrorMessage(error));
+			const events = ['error', 'globalError', 'errorFolderDir', 'connect_error'];
+			for (const event of events) this.socket.on(event, onError);
+			return () => {
+				for (const event of events) this.socket.off(event, onError);
+			};
 		},
 		onScriptListenerState() {
-			this.socket.on('scriptStart', (data) => {
-				console.log(data);
-				this.scriptState = data;
-			});
-			this.socket.on('scriptStop', (data) => {
-				console.log(data);
-				this.scriptState = data;
-			});
+			const updateState = (state: string) => {
+				this.scriptState = state;
+			};
+			this.socket.on('scriptStart', updateState);
+			this.socket.on('scriptStop', updateState);
+			return () => {
+				this.socket.off('scriptStart', updateState);
+				this.socket.off('scriptStop', updateState);
+			};
 		},
 	},
 });

@@ -6,9 +6,7 @@
 		"cypress.config.*",
 		"nightwatch.conf.*",
 		"playwright.config.*",
-		"eslint.config.*",
-		"backend/**/*",
-		"backend/server/**/*"
+		"eslint.config.*"
 	],
 	"compilerOptions": {
 		"noEmit": true,

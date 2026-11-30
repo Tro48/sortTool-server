@@ -1,6 +1,7 @@
 <script setup lang="ts">
+defineOptions({ name: 'MainPage' });
 import { storeToRefs } from 'pinia';
-import { onMounted } from 'vue';
+import { onMounted, onUnmounted, ref } from 'vue';
 import { useSocket } from '../stores/useSettingsStore';
 import LogsBlock from './LogsBlock.vue';
 import SettingsBlock from './SettingsBlock.vue';
@@ -9,8 +10,18 @@ import TabsPanel from './TabsPanel.vue';
 const socket = useSocket();
 const { scriptState } = storeToRefs(socket);
 
+const socketError = ref('');
+let unsubscribe = () => {};
+let unsubscribeErrors = () => {};
 onMounted(() => {
-	socket.onScriptListenerState();
+	unsubscribe = socket.onScriptListenerState();
+	unsubscribeErrors = socket.onServerError((message) => {
+		socketError.value = message;
+	});
+});
+onUnmounted(() => {
+	unsubscribe();
+	unsubscribeErrors();
 });
 </script>
 
@@ -44,6 +55,7 @@ onMounted(() => {
 		</div>
 		<p v-if="scriptState">{{ scriptState }}</p>
 	</header>
+	<p v-if="socketError" role="alert">{{ socketError }}</p>
 	<main class="main">
 		<TabsPanel :names="['Логи', 'Настройки']" :panels="[LogsBlock, SettingsBlock]" />
 	</main>

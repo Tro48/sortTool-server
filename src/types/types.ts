@@ -8,12 +8,29 @@ export interface SettingsFileData {
 }
 
 export interface ILogItem {
+	id?: string;
 	fileName: string;
 	state: 'pending' | 'pass' | 'error';
 	message: string;
+	timestamp?: string;
 }
 
 export interface UseLogs {
 	logsList: Map<string, ILogItem>;
+	logVersions: Map<string, number>;
+	logRevision: number;
+	logsClearedVersion: number;
 	isLoading: boolean;
+	isClearingLogs: boolean;
+	error: string;
+	fetchVersion: number;
+}
+
+export interface PendingTransferJob {
+	id: string;
+	fileName: string;
+	originalPath: string;
+	claimedPath: string;
+	destination: string;
+	createdAt: string;
 }

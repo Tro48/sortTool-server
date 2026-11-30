@@ -1,16 +1,16 @@
 {
-  "extends": "@tsconfig/node24/tsconfig.json",
   "compilerOptions": {
-    "outDir": "dist-server",
     "module": "ESNext",
-    "moduleResolution": "Bundler", /* Разрешает импорты без расширений */
-    "target": "ES2021",
-    "lib": ["ES2021", "ESNext"],
-    "noEmit": false,
+    "moduleResolution": "Bundler",
+    "target": "ES2019",
+    "lib": ["ES2019"],
+    "types": ["node"],
+    "strict": true,
+    "noEmit": true,
+    "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.backend.tsbuildinfo",
     "esModuleInterop": true,
     "skipLibCheck": true,
-    "allowImportingTsExtensions": false,
-    "rootDir": "."
+    "forceConsistentCasingInFileNames": true
   },
   "include": ["backend/**/*"]
 }

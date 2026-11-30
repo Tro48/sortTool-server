@@ -1,233 +1,171 @@
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
-import { DefaultEventsMap, Server } from 'socket.io';
-import { SettingsFileData } from '../../src/types/types';
-const rootDir = process.pkg ? path.dirname(process.execPath) : process.cwd();
+import type { Server } from 'socket.io';
+import type { ILogItem, SettingsFileData } from '../../src/types/types';
+import { readLogs, readSettings, writeLog } from './storage';
+import {
+	TransferQueue,
+	type PreparedTransfer,
+	type TransferQueueOptions,
+} from './transferQueue';
+export {
+	configPath,
+	jobsDir,
+	logsDir,
+	settingsDir,
+	clearLogs,
+} from './storage';
+export { TransferQueue } from './transferQueue';
 
-export const settingsDir = process.pkg
-	? path.join(rootDir, 'settings.json')
-	: path.resolve(rootDir, './backend/settings.json');
+let defaultQueue: TransferQueue | undefined;
 
-export const logsDir = process.pkg
-	? path.join(rootDir, 'logs.json')
-	: path.resolve(rootDir, './backend/logs.json');
-
-export const configPath = process.pkg
-	? path.join(rootDir, 'config.json')
-	: path.resolve(rootDir, './backend/config.json');
-
-const messageStore = new Map();
-const platform = os.platform();
-const escapeRegExp = (str: string) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-const sendLog = (
+export function sendLog(
 	message: string,
-	state: 'pending' | 'pass' | 'error' | 'globalError',
+	state: ILogItem['state'],
 	fileName: string,
-	io: Server<DefaultEventsMap, DefaultEventsMap, DefaultEventsMap, unknown>,
-	messageStore: Map<string, { fileName: string; state: string; message: string }>,
-) => {
+	io: Server,
+	id?: string,
+): boolean {
 	const date = new Date();
-	if (state === 'globalError') {
-		io.emit('error', message);
-	} else {
-		messageStore.set(fileName, {
-			fileName,
-			state,
-			message:
-				date.toLocaleString('ru-RU', {
-					year: 'numeric',
-					month: '2-digit',
-					day: '2-digit',
-					hour: '2-digit',
-					minute: '2-digit',
-					second: '2-digit',
-					hour12: false
-				  }) +
-				' ' +
-				message,
-		});
-		io.emit('log', messageStore.get(fileName)); // Отправка на фронт
-	}
-};
-
-export const watchNewFolder = (
-	settingsData: SettingsFileData,
-	io: Server<DefaultEventsMap, DefaultEventsMap, DefaultEventsMap, unknown>,
-) => {
-	fs.watch(settingsData.foldersDir, (evt, fileName) => {
-		if (evt === 'rename' && fileName) {
-			const fullPath = path.join(settingsData.foldersDir, fileName);
-
-			// Проверяем, существует ли объект и является ли он папкой
-			fs.stat(fullPath, (err, stats) => {
-				if (!err && stats.isDirectory()) {
-					io.emit('newFolderAadd', { newFolder: true });
-				}
-			});
-		}
-	});
-};
-
-export const getFileName = (dir: string) =>
-	dir.split(platform === 'win32' ? '\\' : '/').slice(-1)[0];
-
-export const getDb = (): { settingsData: SettingsFileData; logsData: Record<string, string> } => {
-	let settingsData: SettingsFileData = {
-		foldersDir: '',
-		ignoredChars: [],
-		separators: '',
-		tagsDir: {},
-		listenDir: '',
-		ignoredNames: [],
+	const log: ILogItem = {
+		...(id ? { id } : {}),
+		fileName,
+		state,
+		timestamp: date.toISOString(),
+		message: `${date.toLocaleString('ru-RU', { hour12: false })} ${message}`,
 	};
-
-	let logsData = {};
+	let persisted = false;
 	try {
-		if (fs.existsSync(settingsDir)) {
-			const settingsFile = fs.readFileSync(settingsDir, 'utf-8');
-			settingsData = Object.assign(settingsData, JSON.parse(settingsFile));
-		} else {
-			fs.writeFileSync(settingsDir, JSON.stringify(settingsData));
-		}
-
-		if (fs.existsSync(logsDir)) {
-			const logsFile = fs.readFileSync(logsDir, 'utf-8');
-			logsData = Object.assign(logsData, JSON.parse(logsFile));
-		} else {
-			fs.writeFileSync(logsDir, JSON.stringify(logsData));
-		}
+		writeLog(log);
+		persisted = true;
 	} catch (error) {
-		console.error('Ошибка при чтении данных из файлов:', error);
+		console.error('Ошибка сохранения журнала:', error);
+		io.emit('error', 'Не удалось сохранить журнал на диск');
 	}
-	return { settingsData, logsData };
-};
+	io.emit('log', log);
+	return persisted;
+}
 
-export const calculateNewDir = (dir: string): string => {
-	const { settingsData } = getDb();
-	const separatorDir = platform === 'win32' ? '\\' : '/';
-	let newDir = '';
+export function watchNewFolder(settings: SettingsFileData, io: Server): fs.FSWatcher {
+	const watcher = fs.watch(settings.foldersDir, () =>
+		io.emit('newFolderAadd', { newFolder: true }),
+	);
+	watcher.on('error', (error) => {
+		console.error('Ошибка наблюдения за папками:', error);
+		io.emit('errorFolderDir', 'Папка назначения недоступна');
+	});
+	return watcher;
+}
+
+export const getFileName = (file: string) => path.basename(file);
+export const getDb = () => ({ settingsData: readSettings(), logsData: readLogs() });
+
+export function calculateNewDir(file: string, settings = readSettings()): string {
+	if (!settings.foldersDir) return '';
+	const fileName = path.basename(file);
+	const stem = path.basename(file, path.extname(file)).toUpperCase();
+	const separator = settings.separators;
+	let normalized = stem.replace(/[- ]/g, separator || ' ');
+	for (const { value } of settings.ignoredChars)
+		normalized = normalized.split(value.toUpperCase()).join(separator || ' ');
+	const parts = normalized.split(separator || /\s+/).filter(Boolean);
+	const tagParts = new Set(
+		Object.keys(settings.tagsDir).flatMap((tag) => tag.split(separator || /\s+/)),
+	);
+	const matched = parts.filter((part) => tagParts.has(part));
+	const direct = matched.join(separator);
+	const reverse = [...matched].reverse().join(separator);
+	const folder = settings.tagsDir[direct] || settings.tagsDir[reverse];
+	if (!folder) return '';
+	const root = path.resolve(settings.foldersDir);
+	const destination = path.resolve(root, folder);
+	if (path.dirname(destination) !== root) return '';
 	try {
-		const settings: SettingsFileData = settingsData;
-		const ignoredCharData = settings.ignoredChars
-			.map((data) => escapeRegExp(data.value))
-			.join('');
-		const pattern = new RegExp(`[- \\${ignoredCharData}]`, 'g');
-		const fileName = dir.split(separatorDir).slice(-1)[0];
-		if (fileName === '.DS_Store') return '';
-		const separator = settings.separators;
-		const tags = Object.keys(settings.tagsDir);
-		if (!fileName) return '';
-		const fileNameArr = fileName.replace(pattern, separator).toUpperCase().split(separator);
-		const arrTag = fileNameArr.filter((part) =>
-			tags.some((key) => key.split(separator).includes(part)),
+		const realRoot = fs.realpathSync(root);
+		const realDestination = fs.realpathSync(destination);
+		if (path.dirname(realDestination) !== realRoot) return '';
+	} catch {
+		return '';
+	}
+	return path.join(destination, fileName.replace(/ /g, separator || ' '));
+}
+
+async function prepareTransfer(file: string, io: Server): Promise<PreparedTransfer | null> {
+	const fileName = path.basename(file);
+	if (path.extname(fileName).toLowerCase() !== '.pdf') return null;
+	let settings: SettingsFileData;
+	try {
+		settings = readSettings();
+	} catch (error) {
+		sendLog(
+			`Ошибка чтения настроек: ${error}. Исходный файл сохранён.`,
+			'error',
+			fileName,
+			io,
 		);
-		let tag;
-		if (arrTag.length === 1) {
-			tag = arrTag[0];
-			newDir =
-				settings.foldersDir +
-				settings.tagsDir[tag] +
-				separatorDir +
-				fileName.replace(/ /g, separator);
-		} else if (arrTag.length > 1) {
-			tag = arrTag.join(separator);
-			if (settings.tagsDir[tag]) {
-				newDir =
-					settings.foldersDir +
-					settings.tagsDir[tag] +
-					separatorDir +
-					fileName.replace(/ /g, separator);
-			} else {
-				tag = arrTag.reverse().join(separator);
-				console.log(tag);
-				newDir =
-					settings.foldersDir +
-					settings.tagsDir[tag] +
-					separatorDir +
-					fileName.replace(/ /g, separator);
-			}
-		} else {
-			newDir = '';
-		}
-	} catch (error) {
-		console.error(error);
+		return null;
 	}
-	return newDir;
-};
-
-const setLogDataFile = (
-	fileName: string,
-	io: Server<DefaultEventsMap, DefaultEventsMap, DefaultEventsMap, unknown>,
-) => {
+	if (settings.ignoredNames.includes(fileName)) return null;
 	try {
-		const jsonFileData: string = fs.readFileSync(logsDir, 'utf8');
-		const logs = JSON.parse(jsonFileData);
-		logs[fileName] = messageStore.get(fileName);
-		fs.writeFileSync(logsDir, JSON.stringify(logs, null, 2), 'utf8');
-		messageStore.delete(fileName);
+		if (!(await fs.promises.lstat(file)).isFile()) return null;
+	} catch {
+		return null;
+	}
+	let destination: string;
+	try {
+		destination = calculateNewDir(file, settings);
 	} catch (error) {
-		console.log(error);
-		sendLog(`Ошибка записи файла ${error}`, 'globalError', fileName, io, messageStore);
+		sendLog(
+			`Ошибка отправки: ${error}. Исходный файл сохранён.`,
+			'error',
+			fileName,
+			io,
+		);
+		return null;
 	}
-};
+	if (!destination) {
+		sendLog(
+			'Не найдена цветовая схема или папка назначения. Исходный файл сохранён.',
+			'error',
+			fileName,
+			io,
+		);
+		return null;
+	}
+	return { fileName, destination };
+}
 
-export async function copyFile(
-	path: string,
-	io: Server<DefaultEventsMap, DefaultEventsMap, DefaultEventsMap, unknown>,
-) {
-	const fileName = getFileName(path);
-	const fileFormat = fileName.split('.');
-	if (fileFormat[fileFormat.length - 1] !== 'pdf') return;
-	const { settingsData } = getDb();
-	if (settingsData.ignoredNames.includes(fileName)) return;
-	const newFileDir = calculateNewDir(path);
-	if (newFileDir) {
-		try {
-			fs.copyFile(path, newFileDir, (err) => {
-				if (err) {
-					sendLog('Ожидание...', 'pending', fileName, io, messageStore);
-					return;
-				}
-				fs.unlink(path, (err) => {
-					if (err) {
-						console.error(err);
-						sendLog(
-							`Ошибка удаления ${err}`,
-							'globalError',
-							fileName,
-							io,
-							messageStore,
-						);
-						return;
-					}
-					const newFileDirArr = newFileDir.split(platform === 'win32' ? '\\' : '/');
-					const folder = newFileDirArr[newFileDirArr.length - 2];
-					sendLog(`Файл отправлен в папку ${folder}`, 'pass', fileName, io, messageStore);
-					setLogDataFile(fileName, io);
-				});
-			});
-			// oxlint-disable-next-line no-unused-vars
-		} catch (err) {
-			sendLog(`Ошибка отправки: ${err}`, 'error', fileName, io, messageStore);
-			setLogDataFile(fileName, io);
-		}
-	} else {
-		fs.unlink(path, (err) => {
-			if (err) {
-				console.error(err);
-				sendLog(`Ошибка удаления файла ${err}`, 'globalError', fileName, io, messageStore);
-				return;
-			}
-			sendLog(
-				'В имени файла отсутствует цветовая схема для поиска. Измените имя файла и попробуйте снова',
-				'error',
-				fileName,
-				io,
-				messageStore,
-			);
-			setLogDataFile(fileName, io);
-		});
-	}
+export function configureTransferQueue(
+	io: Server,
+	options: { pollInterval?: number } = {},
+): TransferQueue {
+	defaultQueue = new TransferQueue({
+		prepare: (file) => prepareTransfer(file, io),
+		sendLog: (message, state, fileName, id) =>
+			sendLog(message, state, fileName, io, id),
+		pollInterval: options.pollInterval,
+	} satisfies TransferQueueOptions);
+	return defaultQueue;
+}
+
+export function getTransferQueue(
+	io: Server,
+	options: { pollInterval?: number } = {},
+): TransferQueue {
+	if (!defaultQueue) return configureTransferQueue(io, options);
+	return defaultQueue;
+}
+
+export async function resetTransferQueue(): Promise<void> {
+	const queue = defaultQueue;
+	defaultQueue = undefined;
+	if (queue) await queue.stop();
+}
+
+export function copyFile(file: string, io: Server): Promise<void> {
+	return getTransferQueue(io).enqueue(file);
+}
+
+export async function drainFileOperations(): Promise<void> {
+	if (defaultQueue) await defaultQueue.drainActiveCopies();
 }

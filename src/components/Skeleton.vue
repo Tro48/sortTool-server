@@ -1,4 +1,5 @@
 <script setup lang="ts">
+defineOptions({ name: 'LoadingSkeleton' });
 import type { PropType } from 'vue';
 
 const props = defineProps({

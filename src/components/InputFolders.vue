@@ -1,50 +1,28 @@
 <script setup lang="ts">
 import { useSettings, useSocket } from '@/stores/useSettingsStore';
 import { storeToRefs } from 'pinia';
-import { onMounted, ref } from 'vue';
+import { onMounted, onUnmounted } from 'vue';
 import VueSelect from 'vue3-select-component';
 
-const socket = useSocket();
-
-const props = defineProps<{
-	modelValue: { type: string; default: '' };
-	customClass?: string;
-}>();
-
-const selected = ref('');
-
-const model = defineModel();
-
-const emit = defineEmits(['update:modelValue', 'input', 'change']);
-
-function onInput(e: Event) {
-	const val = (e.target as HTMLInputElement).value;
-	emit('update:modelValue', val);
-	emit('input', val);
-}
-
+const model = defineModel<string>({ default: '' });
 const settings = useSettings();
+const socket = useSocket();
 const { getFolders, pendingFolders } = storeToRefs(settings);
 
+let unsubscribe = () => {};
 onMounted(() => {
+	unsubscribe = socket.onNewFolder(settings.fetchAllFolders);
 	settings.fetchAllFolders();
-	socket.onNewFolder(settings.fetchAllFolders);
 });
+onUnmounted(() => unsubscribe());
 </script>
 <template>
 	<VueSelect
-		v-if="pendingFolders"
-		class="search-input"
-		v-model="selected"
-		:options="getFolders"
-		@input="onInput"
-	/>
-	<VueSelect
-		v-else-if="getFolders"
 		class="search-input"
 		v-model="model"
 		:options="getFolders"
-		@input="onInput"
+		:is-disabled="pendingFolders"
+		:is-loading="pendingFolders"
 	/>
 </template>
 <style scoped>

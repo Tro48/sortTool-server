@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import ButtonUi from '@/components/ButtonUi.vue';
+import { getErrorMessage } from '@/api';
 import { useSettings } from '@/stores/useSettingsStore';
 import { type SettingsFileData } from '@/types/types';
 import { ref, toRef } from 'vue';
@@ -12,28 +13,50 @@ const props = defineProps({
 const isDownloadButton = toRef(props, 'isDownloadButton');
 const customClass = toRef(props, 'customClass');
 const settings = useSettings();
-
 const inputRef = ref<HTMLInputElement | null>(null);
 const loading = ref(false);
+const importError = ref('');
 
 function openPicker() {
 	inputRef.value?.click();
 }
 
-async function onChange(e: Event) {
-	const file = (e.target as HTMLInputElement).files?.[0];
-	if (!file) return;
-
+function onChange(event: Event) {
+	const input = event.target as HTMLInputElement;
+	const file = input.files?.[0];
+	if (!file || loading.value) return;
+	loading.value = true;
+	importError.value = '';
 	const reader = new FileReader();
-	reader.onload = async (e) => {
+	const finishReading = () => {
+		loading.value = false;
+		input.value = '';
+	};
+	reader.onload = async () => {
 		try {
-			const data: SettingsFileData = JSON.parse(e.target?.result as string);
-			await settings.fetchUploadSettings(data);
-			await settings.fetchSettingsDirState();
-			router.push({ name: 'Home' });
+			const data: SettingsFileData = JSON.parse(String(reader.result));
+			if (!(await settings.fetchUploadSettings(data))) {
+				importError.value = settings.error;
+				return;
+			}
+			if (!(await settings.fetchSettingsDirState()) || !settings.isSettingsDirState) {
+				importError.value =
+					settings.error || 'Укажите папку отслеживания и папку назначения';
+				return;
+			}
+			await router.push({ name: 'Home' });
 		} catch (error) {
-			console.error('Error parsing JSON:', error);
+			importError.value =
+				error instanceof SyntaxError
+					? 'Некорректный JSON в файле настроек'
+					: getErrorMessage(error);
+		} finally {
+			finishReading();
 		}
+	};
+	reader.onerror = () => {
+		importError.value = 'Не удалось прочитать файл настроек';
+		finishReading();
 	};
 	reader.readAsText(file);
 }
@@ -42,6 +65,7 @@ async function onChange(e: Event) {
 <template>
 	<div class="settings-dw-block" :class="customClass">
 		<slot></slot>
+		<p v-if="importError" role="alert">{{ importError }}</p>
 		<input
 			ref="inputRef"
 			class="visually-hidden"
@@ -58,6 +82,7 @@ async function onChange(e: Event) {
 		>
 		<ButtonUi
 			v-if="isDownloadButton"
+			:disabled="settings.isDownloadSettings"
 			type="button"
 			@click="settings.fetchDownloadSettings"
 			tooltip="Сохранить файл с настройками"

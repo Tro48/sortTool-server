@@ -1,6 +1,5 @@
 {
-    "watch": ["server"],
-    "ext": "ts,json",
-    "exec": "tsx ./backend/server/server.ts"
-  }
-  
+  "watch": ["backend"],
+  "ext": "ts",
+  "exec": "tsx ./backend/server/server.ts"
+}

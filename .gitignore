@@ -145,3 +145,9 @@ release
 
 
 backend/*.json
+!backend/config.example.json
+backend/*.tmp
+backend/*.corrupt-*
+
+# Internal design/audit documents are intentionally excluded from published builds.
+/docs/

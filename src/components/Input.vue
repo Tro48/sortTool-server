@@ -1,4 +1,5 @@
 <script setup lang="ts">
+defineOptions({ name: 'TextInput' });
 import { computed, type InputTypeHTMLAttribute } from 'vue';
 
 const props = defineProps<{
@@ -22,7 +23,6 @@ const isValid = computed(() => {
 
 function onInput(e: Event) {
 	const val = (e.target as HTMLInputElement).value;
-	emit('update:modelValue', val);
 	emit('input', val);
 }
 </script>

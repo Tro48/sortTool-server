@@ -1,14 +1,17 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
+import ConfirmDeleteDialog from './ConfirmDeleteDialog.vue';
 import Skeleton from './Skeleton.vue';
 
 const props = defineProps<{
 	data: { id: string; value: string }[];
 	loader?: boolean;
+	error?: string;
 	skeletonCount?: number;
-	delFunc: (id: string) => Promise<void>;
+	delFunc: (id: string) => Promise<boolean>;
 }>();
 
+const itemToDelete = ref<{ id: string; value: string } | null>(null);
 const count = computed(() => props.skeletonCount ?? 3);
 </script>
 
@@ -22,13 +25,21 @@ const count = computed(() => props.skeletonCount ?? 3);
 			<li
 				v-for="item in props.data"
 				:key="item.id"
-				@dblclick="props.delFunc(item.id)"
+				@dblclick="itemToDelete = item"
 				class="data-item"
 			>
 				{{ item.value }}
 			</li>
 		</template>
 	</ul>
+	<ConfirmDeleteDialog
+		v-if="itemToDelete"
+		:itemLabel="itemToDelete.value"
+		:deleteItem="() => props.delFunc(itemToDelete!.id)"
+		:error="props.error"
+		@cancel="itemToDelete = null"
+		@deleted="itemToDelete = null"
+	/>
 </template>
 
 <style scoped>

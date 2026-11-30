@@ -4,7 +4,7 @@ const props = defineProps<{
 }>();
 import { useSettings } from '@/stores/useSettingsStore';
 import { storeToRefs } from 'pinia';
-import { onMounted, ref, watchEffect } from 'vue';
+import { computed, onMounted, ref, watchEffect } from 'vue';
 import ButtonUi from './ButtonUi.vue';
 import FormUi from './FormUi.vue';
 import Input from './Input.vue';
@@ -13,12 +13,18 @@ import SettingsElementsListUi from './SettingsElementsListUi.vue';
 import SettingsPanelContainerUi from './SettingsPanelContainerUi.vue';
 
 const settings = useSettings();
-const { ignoredChars, pendingChars, separators, pendingSep, tagsDir } = storeToRefs(settings);
+const { ignoredChars, pendingChars, separators, pendingSep, tagsDir, pendingTagsDir, error } =
+	storeToRefs(settings);
 
 const { typeInput } = props;
 
 const items = typeInput === 'separator' ? separators : ignoredChars;
-const isPending = typeInput === 'separator' ? pendingSep : pendingChars;
+const isPending =
+	typeInput === 'tagsInput'
+		? pendingTagsDir
+		: typeInput === 'separator'
+			? pendingSep
+			: pendingChars;
 const fetchSetter =
 	typeInput === 'separator' ? settings.fetchSetSeparator : settings.fetchSetIgnoredChars;
 const fetchRemover =
@@ -30,39 +36,37 @@ const forbiddenRegex = /^[^a-zA-Zа-яА-ЯёЁ0-9\s*\-\\]+$/;
 const dataInput = ref('');
 const errorData = ref('');
 const folderInputData = ref('');
-const dataInputTag = ref('');
 const dataInputTagErrorMessage = ref('');
 
-const handler =
-	typeInput === 'tagsInput'
-		? () => {
-				if (!dataInput.value || !folderInputData.value) return;
-				const tags = dataInput.value.replace(/\s+/g, '').split(',');
-				const data = new Map<string, string>();
-				tags.forEach((tag) => {
-					data.set(tag, folderInputData.value);
-				});
-				settings.fetchSetTagsDir(data);
-				dataInput.value = '';
-				folderInputData.value = '';
-			}
-		: () => {
-				if (!dataInput.value) return;
-				fetchSetter(dataInput.value);
-				dataInput.value = '';
-			};
-
-const onInputData = (value: string) => {
-	dataInput.value = value;
-};
-
-const onInputTagData = (value: string) => {
-	dataInputTag.value = value;
-};
-
+const normalizeTags = (value: string) => value.toUpperCase().replace(/\s+/g, '').split(',');
 const validateTagInput = (value: string): boolean => {
-	const dataArr = value.toUpperCase().replace(' ', '').split(',');
-	return !dataArr.some((str) => tagsDir.value.has(str));
+	const tags = normalizeTags(value);
+	return (
+		tags.every((tag) => tag && !tagsDir.value.has(tag)) && new Set(tags).size === tags.length
+	);
+};
+const canSubmit = computed(
+	() =>
+		Boolean(dataInput.value) &&
+		!isPending.value &&
+		(typeInput === 'tagsInput'
+			? validateTagInput(dataInput.value) && Boolean(folderInputData.value)
+			: forbiddenRegex.test(dataInput.value)),
+);
+
+const handler = async () => {
+	if (!canSubmit.value) return;
+	if (typeInput === 'tagsInput') {
+		const tags = new Map(
+			normalizeTags(dataInput.value).map((tag) => [tag, folderInputData.value]),
+		);
+		if (await settings.fetchSetTagsDir(tags)) {
+			dataInput.value = '';
+			folderInputData.value = '';
+		}
+	} else if (await fetchSetter(dataInput.value)) {
+		dataInput.value = '';
+	}
 };
 
 onMounted(() => {
@@ -81,8 +85,8 @@ watchEffect(() => {
 	} else {
 		errorData.value = '';
 	}
-	if (!validateTagInput(dataInputTag.value)) {
-		dataInputTagErrorMessage.value = 'Такая цветовая схема уже существует';
+	if (dataInput.value && !validateTagInput(dataInput.value)) {
+		dataInputTagErrorMessage.value = 'Укажите уникальные цветовые схемы через запятую';
 	} else {
 		dataInputTagErrorMessage.value = '';
 	}
@@ -100,7 +104,6 @@ watchEffect(() => {
 						id="tag-name"
 						type="text"
 						placeholder="CMYK, BL2..."
-						@input="onInputTagData"
 						:regex="validateTagInput"
 						:errorMessage="dataInputTagErrorMessage"
 					/>
@@ -109,13 +112,7 @@ watchEffect(() => {
 					<label class="input-header" for="tag-folder">Выбрать папку:</label>
 					<div class="input-group-tag-button-block">
 						<InputFolders v-model="folderInputData" placeholder="Выберите папку" />
-						<ButtonUi
-							:disabled="
-								!dataInputTag ||
-								dataInputTagErrorMessage.length > 0 ||
-								!folderInputData
-							"
-							type="submit"
+						<ButtonUi :disabled="!canSubmit" type="submit"
 							><v-icon>mdi-tag-plus-outline</v-icon></ButtonUi
 						>
 					</div>
@@ -123,10 +120,11 @@ watchEffect(() => {
 			</template>
 			<template v-else>
 				<h3 class="input-header">
-					Разделитель:
+					{{ typeInput === 'separator' ? 'Разделитель:' : 'Игнорируемые символы:' }}
 					<span
 						><SettingsElementsListUi
 							:delFunc="fetchRemover"
+							:error="error"
 							:loader="isPending"
 							:data="items"
 							:skeletonCount="items.length"
@@ -135,14 +133,13 @@ watchEffect(() => {
 				<div class="input-group">
 					<Input
 						v-model="dataInput"
-						@input="onInputData"
 						type="text"
 						:placeholder="placeholder"
 						maxlength="1"
 						:errorMessage="errorData"
 						:regex="forbiddenRegex"
 					/>
-					<ButtonUi :disabled="!dataInput || errorData.length > 0" type="submit"
+					<ButtonUi :disabled="!canSubmit" type="submit"
 						><v-icon>mdi-plus-circle-outline</v-icon></ButtonUi
 					>
 				</div>

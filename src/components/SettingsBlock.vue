@@ -3,14 +3,16 @@ import { useSettings } from '@/stores/useSettingsStore';
 import { storeToRefs } from 'pinia';
 import { computed, ref } from 'vue';
 import ButtonUi from './ButtonUi.vue';
+import ConfirmDeleteDialog from './ConfirmDeleteDialog.vue';
 import Input from './Input.vue';
 import SettingsInputPanel from './SettingsInputPanel.vue';
 import WorkingWithFiles from './WorkingWithFiles.vue';
 
 const settings = useSettings();
-const { tagsDir } = storeToRefs(settings);
+const { tagsDir, pendingTagsDir, error } = storeToRefs(settings);
 
 const search = ref('');
+const tagToDelete = ref<string | null>(null);
 
 const tagsEntries = computed(() => {
 	const map = tagsDir.value ?? new Map<string, string>();
@@ -28,6 +30,7 @@ const tagsEntries = computed(() => {
 <template>
 	<section class="settings-section">
 		<WorkingWithFiles isDownloadButton />
+		<p v-if="error" role="alert">{{ error }}</p>
 		<div class="settings-blocks-container">
 			<SettingsInputPanel typeInput="separator" />
 			<SettingsInputPanel typeInput="ignoredChars" />
@@ -47,8 +50,8 @@ const tagsEntries = computed(() => {
 					<span>{{ value }}</span>
 					<ButtonUi
 						type="button"
-						:disabled="true"
-						@click="settings.removeTagItem(key)"
+						:disabled="pendingTagsDir"
+						@click="tagToDelete = key"
 						customClass="delete-button"
 						tooltip="Удалить цветовую схему"
 					>
@@ -57,6 +60,14 @@ const tagsEntries = computed(() => {
 				</li>
 			</ul>
 		</div>
+		<ConfirmDeleteDialog
+			v-if="tagToDelete !== null"
+			:itemLabel="tagToDelete"
+			:deleteItem="() => settings.removeTagItem(tagToDelete!)"
+			:error="error"
+			@cancel="tagToDelete = null"
+			@deleted="tagToDelete = null"
+		/>
 	</section>
 </template>
 
