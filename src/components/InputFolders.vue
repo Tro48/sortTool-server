@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { useSettings, useSocket } from '@/stores/useSettingsStore';
+import { useSettings } from '@/stores/useSettingsStore';
+import { useSocket } from '@/stores/useSocketStore';
 import { storeToRefs } from 'pinia';
 import { onMounted, onUnmounted } from 'vue';
 import VueSelect from 'vue3-select-component';

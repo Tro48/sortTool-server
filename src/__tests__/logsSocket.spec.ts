@@ -13,7 +13,7 @@ let ioServer: Server;
 let base = '';
 let history: Record<string, ILogItem>;
 let LogsBlock: typeof import('@/components/LogsBlock.vue').default;
-let useSocket: typeof import('@/stores/useSettingsStore').useSocket;
+let useSocket: typeof import('@/stores/useSocketStore').useSocket;
 let sockets: Array<{ connected: boolean; disconnect: () => void }> = [];
 
 const globalOptions = {
@@ -34,7 +34,7 @@ beforeAll(async () => {
 	await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
 	base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 	vi.stubEnv('VITE_API_URL', base);
-	({ useSocket } = await import('@/stores/useSettingsStore'));
+	({ useSocket } = await import('@/stores/useSocketStore'));
 	LogsBlock = (await import('@/components/LogsBlock.vue')).default;
 });
 
@@ -67,6 +67,7 @@ describe('live log socket integration', () => {
 		await vi.waitFor(() => expect(ioServer.engine.clientsCount).toBe(1));
 		const socketStore = useSocket();
 		sockets.push(socketStore.socket);
+		await vi.waitFor(() => expect(socketStore.socket.connected).toBe(true));
 
 		const live: ILogItem = {
 			id: 'live-job',

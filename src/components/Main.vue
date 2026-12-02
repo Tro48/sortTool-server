@@ -2,7 +2,8 @@
 defineOptions({ name: 'MainPage' });
 import { storeToRefs } from 'pinia';
 import { onMounted, onUnmounted, ref } from 'vue';
-import { useSettings, useSocket } from '../stores/useSettingsStore';
+import { useSettings } from '../stores/useSettingsStore';
+import { useSocket } from '../stores/useSocketStore';
 import LogsBlock from './LogsBlock.vue';
 import SettingsBlock from './SettingsBlock.vue';
 import TabsPanel from './TabsPanel.vue';

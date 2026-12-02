@@ -16,6 +16,14 @@ export default defineConfigWithVueTs(
     files: ['**/*.{vue,ts,mts,tsx}'],
   },
 
+  {
+    name: 'app/maintained-max-lines',
+    files: ['**/*.{vue,ts,mts,tsx}'],
+    rules: {
+      'max-lines': ['warn', { max: 300, skipBlankLines: false, skipComments: false }],
+    },
+  },
+
   globalIgnores(['**/dist/**', '**/dist-ssr/**', '**/dist-server/**', '**/dist_bundled/**', '**/release/**', '**/coverage/**']),
 
   ...pluginVue.configs['flat/essential'],

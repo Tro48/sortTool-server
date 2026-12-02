@@ -2,7 +2,7 @@
 import { storeToRefs } from 'pinia';
 import { onMounted, onUnmounted, ref } from 'vue';
 import { useLogs } from '../stores/useLogsStore';
-import { useSocket } from '../stores/useSettingsStore';
+import { useSocket } from '../stores/useSocketStore';
 import ConfirmDeleteDialog from './ConfirmDeleteDialog.vue';
 import LogItem from './Logitem.vue';
 import Skeleton from './Skeleton.vue';
