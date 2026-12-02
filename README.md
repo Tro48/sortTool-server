@@ -82,6 +82,8 @@ SortTool автоматически отправляет PDF в папки ци�
 
 Установка зависимостей выполняется только на машине сборки. Поддерживаются версии Node из `package.json`: `^20.19.0 || >=22.12.0`; для новой машины используйте поддерживаемую LTS-ветку. Среда сборки и среда внутри EXE — разные вещи.
 
+Серверная очередь передач сохраняет стабильный фасад `backend/scripts/transferQueue.ts`; его публичные экспорты и путь импорта не меняются. Ответственности разделены между модулями `backend/scripts/queue/`: `manifest`/`recordStore` (атомарный `jobs.json`), `model` (идентичность и классификация ошибок), `diagnostics` (ревизия, журнал и heartbeat), `cancellation`/`readinessGate` (отмена и проверка готовности), `reservations`/`scheduler` (резервирование имени и FIFO по назначению), `intake`/`recovery` (приём и восстановление), `directTransfer`/`stagedTransfer`/`claimedTransfer` (копирование), `completion`/`cleanup`/`outcomes` (фиксация и очистка исходника). Связи — типизированные узкие зависимости без наследования; общее состояние принадлежит одному модулю. Проверка готовности Windows остаётся в `backend/scripts/readiness.ts`.
+
 ```sh
 npm ci
 npm run start-server
